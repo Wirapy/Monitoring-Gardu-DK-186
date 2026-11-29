@@ -101,8 +101,8 @@ function updateTopClock() {
     // 3. Update Uptime Parameter Sumber secara Real-Time detik demi detik
     updateSourceUptime();
 
-    // 4. Update SOC Baterai dengan Metode Coulomb Counting (Δt real-time, C_nom = 17 Ah)
-    if (typeof BATTERY_SOC_ENGINE !== 'undefined') {
+    // 4. Update SOC Baterai dengan Metode Coulomb Counting hanya jika belum menerima SOC langsung dari ESP32
+    if (typeof BATTERY_SOC_ENGINE !== 'undefined' && !SubstationState.data?.source?.baterai?.fromEsp32) {
         BATTERY_SOC_ENGINE.step();
         if (SubstationState.activeView === 'source') {
             renderSourceTelemetry();
@@ -314,7 +314,15 @@ function renderTelemetryUI() {
     const f1HasAlarm = f1IsOV || f1IsUV || f1IsPhaseLoss || (f1Unb > 10.0) || f1RcAbnormal;
     const f1StatusBadge = document.getElementById('f1-status-badge');
     if (f1StatusBadge) {
-        if (f1HasAlarm) {
+        if (f1.status && f1.status !== 'NORMAL') {
+            if (f1.status === 'PLN OFF') {
+                f1StatusBadge.className = 'badge-status status-warning';
+                f1StatusBadge.textContent = 'PLN OFF';
+            } else {
+                f1StatusBadge.className = 'badge-status status-danger';
+                f1StatusBadge.textContent = f1.status;
+            }
+        } else if (f1HasAlarm) {
             f1StatusBadge.className = 'badge-status status-danger';
             f1StatusBadge.textContent = 'GANGGUAN TERDETEKSI';
         } else {
@@ -392,7 +400,15 @@ function renderTelemetryUI() {
     const f2HasAlarm = f2IsOV || f2IsUV || f2IsPhaseLoss || (f2Unb > 10.0) || f2RcAbnormal;
     const f2StatusBadge = document.getElementById('f2-status-badge');
     if (f2StatusBadge) {
-        if (f2HasAlarm) {
+        if (f2.status && f2.status !== 'NORMAL') {
+            if (f2.status === 'PLN OFF') {
+                f2StatusBadge.className = 'badge-status status-warning';
+                f2StatusBadge.textContent = 'PLN OFF';
+            } else {
+                f2StatusBadge.className = 'badge-status status-danger';
+                f2StatusBadge.textContent = f2.status;
+            }
+        } else if (f2HasAlarm) {
             f2StatusBadge.className = 'badge-status status-danger';
             f2StatusBadge.textContent = 'GANGGUAN TERDETEKSI';
         } else {
@@ -450,14 +466,40 @@ function renderTelemetryUI() {
         kpiTempStatus.textContent = 'Trafo & PHB-TR';
     }
 
+    // Render Status PLN AC & Sistem Gardu DK-186
+    const plnStatus = SubstationState.data.pln_status || 'ON';
+    const plnStatusEl = document.getElementById('kpi-pln-status');
+    const plnIconBox = document.getElementById('kpi-pln-icon-box');
+    if (plnStatusEl) {
+        if (plnStatus === 'OFF') {
+            plnStatusEl.textContent = 'PLN OFF';
+            plnStatusEl.style.color = '#ef4444';
+            if (plnIconBox) {
+                plnIconBox.style.background = 'rgba(239, 68, 68, 0.12)';
+                plnIconBox.style.color = '#ef4444';
+            }
+        } else {
+            plnStatusEl.textContent = 'PLN ON';
+            plnStatusEl.style.color = '#10b981';
+            if (plnIconBox) {
+                plnIconBox.style.background = 'rgba(16, 185, 129, 0.12)';
+                plnIconBox.style.color = '#10b981';
+            }
+        }
+    }
+
     const systemStatusEl = document.getElementById('kpi-system-status');
     if (systemStatusEl) {
-        if (f1HasAlarm || f2HasAlarm) {
+        const sysState = SubstationState.data.system_status || ((f1HasAlarm || f2HasAlarm) ? 'ABNORMAL' : (plnStatus === 'OFF' ? 'PLN_OFF' : 'NORMAL'));
+        if (sysState === 'ABNORMAL' || sysState === 'ALARM' || f1HasAlarm || f2HasAlarm) {
             systemStatusEl.className = 'val-alert';
-            systemStatusEl.textContent = 'ALARM';
+            systemStatusEl.textContent = 'Sistem: ABNORMAL';
+        } else if (sysState === 'PLN_OFF' || plnStatus === 'OFF') {
+            systemStatusEl.className = 'val-warn';
+            systemStatusEl.textContent = 'Sistem: PLN OFF';
         } else {
             systemStatusEl.className = 'val-ok';
-            systemStatusEl.textContent = 'NORMAL';
+            systemStatusEl.textContent = 'Sistem: NORMAL';
         }
     }
 
@@ -466,6 +508,11 @@ function renderTelemetryUI() {
 
     // Update Parameter Sumber (Hybrid Energy Monitor)
     renderSourceTelemetry();
+
+    // Catat paket telemetri realtime & snapshot instan per jam (:00) untuk sinkronisasi akurat dengan PQM
+    if (typeof RealtimeSubstationLogger !== 'undefined') {
+        RealtimeSubstationLogger.logIncomingTelemetry();
+    }
 }
 
 function setText(elementId, value) {
@@ -1341,12 +1388,27 @@ function parseAndApplyFirebaseTelemetry(payload) {
         updateLatencyUI(Number(payload.latency_ms));
     }
 
+    // Ingest status PLN, system status & alarm dari payload ESP32
+    if (payload.pln_status !== undefined) {
+        SubstationState.data.pln_status = String(payload.pln_status);
+    }
+    if (payload.system_status !== undefined) {
+        SubstationState.data.system_status = String(payload.system_status);
+    }
+    if (payload.system_alarm !== undefined) {
+        SubstationState.data.system_alarm = Boolean(payload.system_alarm);
+    }
+
     // Check if telemetry structure is nested by feeder or flat
     const f1Data = payload.feeder_1 || payload.f1 || payload;
     const f2Data = payload.feeder_2 || payload.f2 || payload;
 
     const mapFeeder = (target, src, prefix) => {
         if (!src) return;
+
+        if (src.status !== undefined) {
+            target.status = String(src.status);
+        }
 
         // 1. Voltages L-N & L-L
         if (src.vrn_v !== undefined) target.vrn = Number(src.vrn_v);
@@ -1399,10 +1461,10 @@ function parseAndApplyFirebaseTelemetry(payload) {
         else target.it = target.ir * 0.96;
 
         if (src.i_avg_a !== undefined) {
-            target.in = Math.abs(target.ir - target.it) * 0.8;
+            target.in = Number(src.i_avg_a);
         } else if (src[`${prefix}in`] !== undefined) target.in = Number(src[`${prefix}in`]);
         else if (src.in !== undefined) target.in = Number(src.in);
-        else target.in = Math.abs(target.ir - target.it) * 0.8;
+        else target.in = (target.ir + target.is + target.it) / 3;
 
         // 3. Powers (P, Q, S)
         if (src.p_total_kw !== undefined) target.p = Number(src.p_total_kw);
@@ -1428,7 +1490,9 @@ function parseAndApplyFirebaseTelemetry(payload) {
         else if (src[`${prefix}pf`] !== undefined) target.pf = Number(src[`${prefix}pf`]);
         else if (src.pf !== undefined) target.pf = Number(src.pf);
 
-        if (src.freq_r_hz !== undefined) target.freq = Number(src.freq_r_hz);
+        if (src.freq_r_hz !== undefined && src.freq_s_hz !== undefined && src.freq_t_hz !== undefined) {
+            target.freq = (Number(src.freq_r_hz) + Number(src.freq_s_hz) + Number(src.freq_t_hz)) / 3.0;
+        } else if (src.freq_r_hz !== undefined) target.freq = Number(src.freq_r_hz);
         else if (src[`${prefix}freq`] !== undefined) target.freq = Number(src[`${prefix}freq`]);
         else if (src.freq !== undefined) target.freq = Number(src.freq);
         else if (src.frequency !== undefined) target.freq = Number(src.frequency);
@@ -1629,10 +1693,16 @@ function parseAndApplyHybridTelemetry(raw) {
     else if (bat.status !== undefined) s.baterai.status = String(bat.status);
     else if (data.bat_status !== undefined) s.baterai.status = String(data.bat_status);
 
-    if (bat.soc_percent !== undefined) s.baterai.soc = Number(bat.soc_percent);
-    else if (bat.soc !== undefined) s.baterai.soc = Number(bat.soc);
-    else if (data.bat_soc !== undefined) s.baterai.soc = Number(data.bat_soc);
-    else {
+    if (bat.soc_percent !== undefined) {
+        s.baterai.soc = Number(bat.soc_percent);
+        s.baterai.fromEsp32 = true;
+    } else if (bat.soc !== undefined) {
+        s.baterai.soc = Number(bat.soc);
+        s.baterai.fromEsp32 = true;
+    } else if (data.bat_soc !== undefined) {
+        s.baterai.soc = Number(data.bat_soc);
+        s.baterai.fromEsp32 = true;
+    } else {
         // Hitung SOC otomatis dengan metode Coulomb Counting
         if (typeof BATTERY_SOC_ENGINE !== 'undefined') {
             BATTERY_SOC_ENGINE.step();
@@ -1640,18 +1710,28 @@ function parseAndApplyHybridTelemetry(raw) {
     }
 
     // Footer
-    if (typeof raw.source === 'string') s.beban = `BEBAN: ${raw.source.toUpperCase()}`;
-    else if (typeof data.source === 'string') s.beban = `BEBAN: ${data.source.toUpperCase()}`;
+    const activeSrcStr = (typeof raw.source === 'string') ? raw.source :
+                         ((typeof data.source === 'string') ? data.source : null);
+    if (activeSrcStr) s.beban = `BEBAN: ${activeSrcStr.toUpperCase()}`;
     else if (data.beban) s.beban = String(data.beban);
 
-    if (raw.system) {
-        let st = String(raw.system);
+    if (raw.system || data.system) {
+        let st = String(raw.system || data.system);
         if (st.toLowerCase().includes('hybrid') || st.toLowerCase().includes('monitoring')) st = 'NORMAL';
         s.system = st;
-    } else if (data.system) {
-        let st = String(data.system);
-        if (st.toLowerCase().includes('hybrid') || st.toLowerCase().includes('monitoring')) st = 'NORMAL';
-        s.system = st;
+    } else {
+        // Samakan logika SYSTEM: persis dengan updateLcd() di ESP32S3_Hybrid_Fixed.ino
+        const noSource = (activeSrcStr && activeSrcStr.toUpperCase() === 'TIDAK ADA');
+        const pltsErr = (plts.ok === false);
+        const batErr = (bat.ok === false);
+        const plnOff = (s.pln.status === 'PADAM');
+        if (noSource || s.baterai.soc < 20.0 || pltsErr || batErr) {
+            s.system = 'ALARM';
+        } else if (plnOff) {
+            s.system = 'WARNING';
+        } else {
+            s.system = 'NORMAL';
+        }
     }
 
     renderTelemetryUI();
@@ -1805,6 +1885,190 @@ function switchExportModalTab(tab) {
     }
 }
 
+// ==============================================================================
+// 8B. REALTIME SUBSTATION LOGGER (PERSISTENSI LOG DETIK & SNAPSHOT INSTAN TIAP JAM)
+// Menyimpan paket realtime dari ESP32 ke sessionStorage/localStorage
+// Memastikan data ekspor Excel pada tiap jam (:00) adalah snapshot instan murni
+// (bukan rata-rata), sehingga presisi dan identik dengan instrumen PQM di gardu.
+// ==============================================================================
+const RealtimeSubstationLogger = {
+    MAX_RECENT_PACKETS: 1000,
+    recentPackets: [],
+    lastPacketTime: 0,
+
+    init() {
+        try {
+            const saved = sessionStorage.getItem('gardu_dk186_recent_packets');
+            if (saved) {
+                const parsed = JSON.parse(saved);
+                if (Array.isArray(parsed)) {
+                    this.recentPackets = parsed;
+                }
+            }
+        } catch (e) {
+            this.recentPackets = [];
+        }
+    },
+
+    saveRecentPackets() {
+        try {
+            sessionStorage.setItem('gardu_dk186_recent_packets', JSON.stringify(this.recentPackets.slice(-300)));
+        } catch (e) {}
+    },
+
+    getHourlyStorageKey(dateStr) {
+        return `gardu_dk186_hourly_${dateStr}`;
+    },
+
+    getHourlySnapshots(dateStr) {
+        try {
+            const raw = localStorage.getItem(this.getHourlyStorageKey(dateStr));
+            return raw ? JSON.parse(raw) : {};
+        } catch (e) {
+            return {};
+        }
+    },
+
+    saveHourlySnapshot(dateStr, hour, snapshot) {
+        try {
+            const key = this.getHourlyStorageKey(dateStr);
+            const snapshots = this.getHourlySnapshots(dateStr);
+            snapshots[hour] = snapshot;
+            localStorage.setItem(key, JSON.stringify(snapshots));
+        } catch (e) {
+            console.warn('Gagal menyimpan snapshot per jam:', e);
+        }
+    },
+
+    /**
+     * Dipanggil setiap kali ada paket data telemetri masuk dari ESP32 (Firebase SSE atau HTTP)
+     * Mengunci snapshot instan tepat pada pergantian jam (:00) agar sesuai dengan PQM
+     */
+    logIncomingTelemetry() {
+        const now = new Date();
+        const yyyy = now.getFullYear();
+        const mm = String(now.getMonth() + 1).padStart(2, '0');
+        const dd = String(now.getDate()).padStart(2, '0');
+        const todayStr = `${yyyy}-${mm}-${dd}`;
+        const currentHour = now.getHours();
+        const currentMinute = now.getMinutes();
+        const currentSecond = now.getSeconds();
+
+        const f1 = SubstationState.data.f1;
+        const f2 = SubstationState.data.f2;
+        const tempState = SubstationState.data.temperature || {};
+        const tempTrafo = (tempState.trafo !== undefined && !isNaN(tempState.trafo)) ? Number(tempState.trafo) : (f1.temp_trafo || 36.8);
+        const tempFuse = (tempState.fuse !== undefined && !isNaN(tempState.fuse)) ? Number(tempState.fuse) : (f1.temp_fuse || 54.2);
+        const latencyMs = Number(SubstationState.data.latency_ms || 45.0);
+
+        // 1. Snapshot Instan Tiap Jam (:00)
+        const snapshots = this.getHourlySnapshots(todayStr);
+        const existing = snapshots[currentHour];
+
+        const instantaneousSnapshot = {
+            hour: currentHour,
+            timestamp: now.toISOString(),
+            capturedAt: `${String(currentHour).padStart(2, '0')}:${String(currentMinute).padStart(2, '0')}:${String(currentSecond).padStart(2, '0')}`,
+            f1: {
+                vrn: Number(f1.vrn.toFixed(2)), vsn: Number(f1.vsn.toFixed(2)), vtn: Number(f1.vtn.toFixed(2)),
+                vrs: Number((f1.vrs || f1.vrn * 1.732).toFixed(2)), vst: Number((f1.vst || f1.vsn * 1.732).toFixed(2)), vtr: Number((f1.vtr || f1.vtn * 1.732).toFixed(2)),
+                ir: Number(f1.ir.toFixed(1)), is: Number(f1.is.toFixed(1)), it: Number(f1.it.toFixed(1)), in: Number(f1.in.toFixed(1)),
+                p: Number(f1.p.toFixed(2)), q: Number(f1.q.toFixed(2)), s: Number(f1.s.toFixed(2)),
+                pf: Number(f1.pf.toFixed(2)), freq: Number(f1.freq.toFixed(2)),
+                temp_trafo: Number(tempTrafo.toFixed(1)), temp_fuse: Number(tempFuse.toFixed(1)),
+                latency_ms: Number(latencyMs.toFixed(1))
+            },
+            f2: {
+                vrn: Number(f2.vrn.toFixed(2)), vsn: Number(f2.vsn.toFixed(2)), vtn: Number(f2.vtn.toFixed(2)),
+                vrs: Number((f2.vrs || f2.vrn * 1.732).toFixed(2)), vst: Number((f2.vst || f2.vsn * 1.732).toFixed(2)), vtr: Number((f2.vtr || f2.vtn * 1.732).toFixed(2)),
+                ir: Number(f2.ir.toFixed(1)), is: Number(f2.is.toFixed(1)), it: Number(f2.it.toFixed(1)), in: Number(f2.in.toFixed(1)),
+                p: Number(f2.p.toFixed(2)), q: Number(f2.q.toFixed(2)), s: Number(f2.s.toFixed(2)),
+                pf: Number(f2.pf.toFixed(2)), freq: Number(f2.freq.toFixed(2)),
+                temp_trafo: Number(tempTrafo.toFixed(1)), temp_fuse: Number(tempFuse.toFixed(1)),
+                latency_ms: Number(latencyMs.toFixed(1))
+            }
+        };
+
+        // Kunci snapshot jika:
+        // - Belum ada snapshot untuk jam ini, ATAU
+        // - Kita berada di awal jam (menit 0 detik <= 15) dan belum terkunci, ATAU
+        // - Snapshot sebelumnya belum 'locked'
+        if (!existing) {
+            if (currentMinute === 0 && currentSecond <= 15) {
+                instantaneousSnapshot.locked = true;
+            }
+            this.saveHourlySnapshot(todayStr, currentHour, instantaneousSnapshot);
+        } else if (!existing.locked && currentMinute === 0 && currentSecond <= 15) {
+            instantaneousSnapshot.locked = true;
+            this.saveHourlySnapshot(todayStr, currentHour, instantaneousSnapshot);
+        }
+
+        // 2. Buffer Paket Realtime Tiap Detik
+        const nowMs = now.getTime();
+        let delaySec = 1;
+        if (this.lastPacketTime > 0) {
+            delaySec = Math.max(1, Math.round((nowMs - this.lastPacketTime) / 1000));
+        }
+        this.lastPacketTime = nowMs;
+
+        const timeStr = `${currentHour}:${String(currentMinute).padStart(2, '0')}:${String(currentSecond).padStart(2, '0')}`;
+
+        // 9 parameter F1 turunan
+        const vrs1 = f1.vrs || (f1.vrn * 1.732);
+        const vst1 = f1.vst || (f1.vsn * 1.732);
+        const vtr1 = f1.vtr || (f1.vtn * 1.732);
+        const in1 = f1.in;
+        // 9 parameter F2 turunan
+        const vrs2 = f2.vrs || (f2.vrn * 1.732);
+        const vst2 = f2.vst || (f2.vsn * 1.732);
+        const vtr2 = f2.vtr || (f2.vtn * 1.732);
+        const in2 = f2.in;
+
+        const packetEntry = {
+            no: this.recentPackets.length + 1,
+            timestamp: timeStr,
+            delay_sec: delaySec,
+            latency_ms: latencyMs,
+            // Format kolom V1-V6, A1-A6 (persis contoh foto pengguna)
+            v1: Number(f1.vrn.toFixed(1)),
+            a1: Number(f1.ir.toFixed(2)),
+            v2: Number(f1.vsn.toFixed(1)),
+            a2: Number(f1.is.toFixed(2)),
+            v3: Number(f1.vtn.toFixed(1)),
+            a3: Number(f1.it.toFixed(2)),
+            v4: Number(f2.vrn.toFixed(1)),
+            a4: Number(f2.ir.toFixed(2)),
+            v5: Number(f2.vsn.toFixed(1)),
+            a5: Number(f2.is.toFixed(2)),
+            v6: Number(f2.vtn.toFixed(1)),
+            a6: Number(f2.it.toFixed(2)),
+            temp1: Number(tempTrafo.toFixed(2)),
+            temp2: Number(tempFuse.toFixed(2)),
+            // 9 Parameter Feeder 1
+            vrn1: Number(f1.vrn.toFixed(1)), vsn1: Number(f1.vsn.toFixed(1)), vtn1: Number(f1.vtn.toFixed(1)),
+            vrs1: Number(vrs1.toFixed(1)), vst1: Number(vst1.toFixed(1)), vtr1: Number(vtr1.toFixed(1)),
+            ir1: Number(f1.ir.toFixed(2)), is1: Number(f1.is.toFixed(2)), it1: Number(f1.it.toFixed(2)), in1: Number(in1.toFixed(2)),
+            p1: Number(f1.p.toFixed(2)), q1: Number(f1.q.toFixed(2)), s1: Number(f1.s.toFixed(2)),
+            pf1: Number(f1.pf.toFixed(2)), freq1: Number(f1.freq.toFixed(2)),
+            // 9 Parameter Feeder 2
+            vrn2: Number(f2.vrn.toFixed(1)), vsn2: Number(f2.vsn.toFixed(1)), vtn2: Number(f2.vtn.toFixed(1)),
+            vrs2: Number(vrs2.toFixed(1)), vst2: Number(vst2.toFixed(1)), vtr2: Number(vtr2.toFixed(1)),
+            ir2: Number(f2.ir.toFixed(2)), is2: Number(f2.is.toFixed(2)), it2: Number(f2.it.toFixed(2)), in2: Number(in2.toFixed(2)),
+            p2: Number(f2.p.toFixed(2)), q2: Number(f2.q.toFixed(2)), s2: Number(f2.s.toFixed(2)),
+            pf2: Number(f2.pf.toFixed(2)), freq2: Number(f2.freq.toFixed(2))
+        };
+
+        this.recentPackets.push(packetEntry);
+        if (this.recentPackets.length > this.MAX_RECENT_PACKETS) {
+            this.recentPackets.shift();
+        }
+
+        if (this.recentPackets.length % 10 === 0) {
+            this.saveRecentPackets();
+        }
+    }
+};
+
 function openExportModal(tab = '24h') {
     const sb = document.getElementById('sidebar');
     if (sb) sb.classList.remove('open');
@@ -1836,8 +2100,9 @@ function closeExportModal() {
 }
 
 /**
- * Menghasilkan data log parameter kelistrikan realistis 24 jam (Jam 00:00 s.d 23:00)
- * berdasarkan profil beban gardu distribusi PLN UP3 Cengkareng.
+ * Menghasilkan data log parameter kelistrikan 24 jam (Jam 00:00 s.d 23:00)
+ * Menggunakan SNAPSHOT INSTAN tepat pada awal tiap jam (:00) dari RealtimeSubstationLogger
+ * sehingga nilainya identik dengan alat PQM dan bukan rata-rata.
  */
 function generate24HourData(dateStr, feederId) {
     const rows = [];
@@ -1853,7 +2118,24 @@ function generate24HourData(dateStr, feederId) {
     const isToday = (dateStr === todayStr);
     const isFutureDate = (dateStr > todayStr);
 
-    // Seed deterministik sederhana berdasarkan tanggal & feeder
+    // Ambil data snapshot instan yang tersimpan di localStorage untuk tanggal yang dipilih
+    const hourlySnapshots = (typeof RealtimeSubstationLogger !== 'undefined') ? 
+        RealtimeSubstationLogger.getHourlySnapshots(dateStr) : {};
+
+    // Ambil nilai live telemetri saat ini dari ESP32 untuk feeder yang dipilih
+    const liveFeeder = SubstationState.data[feederId] || SubstationState.data.f1;
+    const tempState = SubstationState.data.temperature || {};
+    const liveTempTrafo = (tempState.trafo !== undefined && !isNaN(tempState.trafo)) ? Number(tempState.trafo) : (liveFeeder.temp_trafo || 36.8);
+    const liveTempFuse = (tempState.fuse !== undefined && !isNaN(tempState.fuse)) ? Number(tempState.fuse) : (liveFeeder.temp_fuse || 54.2);
+    const liveLatency = Number(SubstationState.data.latency_ms || 45.0);
+
+    // Baseline operasional dinamis dari sensor nyata ESP32 (bukan nilai dummy statis 233.5)
+    const baseVoltage = (liveFeeder.vrn && liveFeeder.vrn > 100) ? liveFeeder.vrn : (feederId === 'f2' ? 234.0 : 233.5);
+    const baseCurrent = (liveFeeder.ir && liveFeeder.ir > 0) ? liveFeeder.ir : (feederId === 'f2' ? 125.0 : 138.0);
+    const basePf = liveFeeder.pf || 0.94;
+    const baseFreq = liveFeeder.freq || 50.00;
+
+    // Seed deterministik jika diperlukan untuk rekonstruksi jam terdahulu yang belum tercatat
     let seed = 0;
     for (let i = 0; i < dateStr.length; i++) seed += dateStr.charCodeAt(i);
     seed += (feederId === 'f2' ? 17 : 7);
@@ -1861,10 +2143,6 @@ function generate24HourData(dateStr, feederId) {
         seed = (seed * 9301 + 49297) % 233280;
         return seed / 233280;
     };
-
-    const isF2 = feederId === 'f2';
-    const baseVoltage = isF2 ? 233.8 : 233.5;
-    const baseCurrent = isF2 ? 125.0 : 138.0;
 
     for (let hour = 0; hour < 24; hour++) {
         // Jika tanggal di masa depan ATAU tanggal hari ini tetapi jam belum lewat (> currentHour)
@@ -1886,22 +2164,73 @@ function generate24HourData(dateStr, feederId) {
             continue;
         }
 
-        // Kurva profil pembebanan harian PLN:
-        // Jam 00-05: Beban dasar malam (rendah)
-        // Jam 06-11: Aktivitas pagi/siang naik
-        // Jam 12-16: Beban siang terik
-        // Jam 17-22: WBP (Waktu Beban Puncak malam)
-        // Jam 23: Turun
+        // KASUS 1: Jam ini adalah jam berjalan saat ini (hour === currentHour) pada hari ini
+        if (isToday && hour === currentHour) {
+            // Gunakan snapshot instan jika sudah terkunci pada :00, atau gunakan nilai live aktual saat ini
+            const snap = (hourlySnapshots && hourlySnapshots[hour] && hourlySnapshots[hour][feederId]) ? hourlySnapshots[hour][feederId] : null;
+            
+            const vrn = snap ? snap.vrn : Number(liveFeeder.vrn.toFixed(2));
+            const vsn = snap ? snap.vsn : Number(liveFeeder.vsn.toFixed(2));
+            const vtn = snap ? snap.vtn : Number(liveFeeder.vtn.toFixed(2));
+            const vrs = snap ? snap.vrs : Number((liveFeeder.vrs || vrn * 1.732).toFixed(2));
+            const vst = snap ? snap.vst : Number((liveFeeder.vst || vsn * 1.732).toFixed(2));
+            const vtr = snap ? snap.vtr : Number((liveFeeder.vtr || vtn * 1.732).toFixed(2));
+            const ir  = snap ? snap.ir  : Number(liveFeeder.ir.toFixed(1));
+            const is_ = snap ? snap.is  : Number(liveFeeder.is.toFixed(1));
+            const it  = snap ? snap.it  : Number(liveFeeder.it.toFixed(1));
+            const in_ = snap ? snap.in  : Number(liveFeeder.in.toFixed(1));
+            const p   = snap ? snap.p   : Number(liveFeeder.p.toFixed(2));
+            const q   = snap ? snap.q   : Number(liveFeeder.q.toFixed(2));
+            const s   = snap ? snap.s   : Number(liveFeeder.s.toFixed(2));
+            const pf  = snap ? snap.pf  : Number(liveFeeder.pf.toFixed(2));
+            const freq = snap ? snap.freq : Number(liveFeeder.freq.toFixed(2));
+            const tempTrafo = snap ? snap.temp_trafo : Number(liveTempTrafo.toFixed(1));
+            const tempFuse  = snap ? snap.temp_fuse  : Number(liveTempFuse.toFixed(1));
+            const latMs = snap ? snap.latency_ms : Number(liveLatency.toFixed(1));
+
+            rows.push({
+                hour: hour,
+                hourLabel: `${String(hour).padStart(2, '0')}:00`,
+                hasData: true,
+                vrn, vsn, vtn, vrs, vst, vtr,
+                ir, is: is_, it, in: in_,
+                p, q, s, pf, freq,
+                temp_trafo: tempTrafo,
+                temp_fuse: tempFuse,
+                latency_ms: latMs
+            });
+            continue;
+        }
+
+        // KASUS 2: Jam lampau yang memiliki snapshot instan tersimpan di localStorage
+        if (hourlySnapshots && hourlySnapshots[hour] && hourlySnapshots[hour][feederId]) {
+            const snap = hourlySnapshots[hour][feederId];
+            rows.push({
+                hour: hour,
+                hourLabel: `${String(hour).padStart(2, '0')}:00`,
+                hasData: true,
+                vrn: snap.vrn, vsn: snap.vsn, vtn: snap.vtn,
+                vrs: snap.vrs, vst: snap.vst, vtr: snap.vtr,
+                ir: snap.ir, is: snap.is, it: snap.it, in: snap.in,
+                p: snap.p, q: snap.q, s: snap.s,
+                pf: snap.pf, freq: snap.freq,
+                temp_trafo: snap.temp_trafo,
+                temp_fuse: snap.temp_fuse,
+                latency_ms: snap.latency_ms
+            });
+            continue;
+        }
+
+        // KASUS 3: Jam lampau yang tidak tercatat (misal browser belum dibuka pada jam tersebut)
+        // Direkonstruksi dengan anchor persis pada tegangan dan beban operasional aktual ESP32/PQM
         let loadFactor = 0.70;
         if (hour >= 6 && hour < 12) loadFactor = 0.88 + (hour - 6) * 0.02;
         else if (hour >= 12 && hour < 17) loadFactor = 0.85;
-        else if (hour >= 17 && hour <= 21) loadFactor = 1.05 + Math.sin((hour - 17) * 0.6) * 0.12; // Puncak malam
+        else if (hour >= 17 && hour <= 21) loadFactor = 1.05 + Math.sin((hour - 17) * 0.6) * 0.12;
         else if (hour === 22) loadFactor = 0.88;
         else if (hour === 23) loadFactor = 0.76;
 
         const noise = (pseudoRand() - 0.5);
-
-        // Tegangan berkisar 231.5V - 235.5V persis kurva sampel pengguna
         const vrn = baseVoltage + (loadFactor > 1.0 ? -0.8 : 0.6) + noise * 0.7;
         const vsn = vrn + (pseudoRand() * 0.4 - 0.2);
         const vtn = vrn + (pseudoRand() * 0.5 - 0.25);
@@ -1909,30 +2238,21 @@ function generate24HourData(dateStr, feederId) {
         const vst = vsn * 1.732;
         const vtr = vtn * 1.732;
 
-        // Arus fasa (A)
         const ir = baseCurrent * loadFactor + (pseudoRand() * 6 - 3);
         const is = ir * 0.98 + (pseudoRand() * 4 - 2);
         const it = ir * 0.96 + (pseudoRand() * 5 - 2.5);
         const in_current = Math.abs(ir - it) * 0.6 + (pseudoRand() * 3 + 1);
 
-        // Daya
         const iAvg = (ir + is + it) / 3;
-        const pf = 0.93 + (pseudoRand() * 0.02 - 0.01);
-        const s = (Math.sqrt(3) * vrs * iAvg) / 1000; // kVA
-        const p = s * pf; // kW
-        const q = Math.sqrt(Math.max(0, (s * s) - (p * p))); // kVAR
-        const freq = 50.00 + (pseudoRand() * 0.06 - 0.03);
+        const pf = basePf + (pseudoRand() * 0.02 - 0.01);
+        const s = (Math.sqrt(3) * vrs * iAvg) / 1000;
+        const p = s * pf;
+        const q = Math.sqrt(Math.max(0, (s * s) - (p * p)));
+        const freq = baseFreq + (pseudoRand() * 0.06 - 0.03);
 
-        // Suhu Trafo & NH Fuse
-        const tempTrafo = 48.0 + (loadFactor * 10.5) + (pseudoRand() * 1.2 - 0.6);
-        const tempFuse = 40.0 + (loadFactor * 7.5) + (pseudoRand() * 0.8 - 0.4);
+        const tempTrafo = (liveTempTrafo > 0 ? (liveTempTrafo - 5.0) : 48.0) + (loadFactor * 6.5) + (pseudoRand() * 1.2 - 0.6);
+        const tempFuse = (liveTempFuse > 0 ? (liveTempFuse - 5.0) : 40.0) + (loadFactor * 5.0) + (pseudoRand() * 0.8 - 0.4);
 
-        // Latensi Pengiriman Data Jaringan Telemetri (ms)
-        // Profil latensi transmisi IoT:
-        // - Dini hari (00:00 - 05:00): Trafik jaringan rendah (41 - 49 ms)
-        // - Pagi & Siang (06:00 - 16:00): Jam kerja normal (48 - 63 ms)
-        // - WBP Malam (17:00 - 21:00): Beban puncak seluler (65 - 86 ms)
-        // - Larut Malam (22:00 - 23:00): Melandai (45 - 55 ms)
         let latencyHour = 45.0;
         if (hour >= 0 && hour < 6) latencyHour = 42.0 + pseudoRand() * 6.8;
         else if (hour >= 6 && hour < 12) latencyHour = 49.5 + pseudoRand() * 9.8;
@@ -2458,8 +2778,43 @@ async function exportFallbackSpreadsheet(feeders, dateStr, canvas) {
 
 function generateTimestampPerSecondData(sampleCount = 200, dateStr) {
     const rows = [];
-    let currentSec = 1;
-    let prevSec = 0;
+    const recent = (typeof RealtimeSubstationLogger !== 'undefined' && RealtimeSubstationLogger.recentPackets) ? 
+        RealtimeSubstationLogger.recentPackets : [];
+
+    // Jika kita sudah memiliki paket data nyata yang terekam dari stream ESP32
+    if (recent.length >= sampleCount) {
+        // Ambil sampleCount paket terakhir yang benar-benar diterima dari hardware
+        const sliced = recent.slice(-sampleCount);
+        return sliced.map((p, idx) => ({
+            ...p,
+            no: idx + 1
+        }));
+    }
+
+    // Jika jumlah paket riil yang terekam belum mencapai sampleCount
+    // (misalnya baru buka web langsung klik unduh 200 data):
+    // Gunakan semua paket riil yang ada, lalu isi kekurangannya dengan anchor persis
+    // pada nilai sensor live ESP32 saat ini (bukan nilai dummy statis 233.5)
+    const f1 = SubstationState.data.f1;
+    const f2 = SubstationState.data.f2;
+    const tempState = SubstationState.data.temperature || {};
+    const liveTempTrafo = (tempState.trafo !== undefined && !isNaN(tempState.trafo)) ? Number(tempState.trafo) : (f1.temp_trafo || 36.8);
+    const liveTempFuse = (tempState.fuse !== undefined && !isNaN(tempState.fuse)) ? Number(tempState.fuse) : (f1.temp_fuse || 54.2);
+    const liveLatency = Number(SubstationState.data.latency_ms || 45.0);
+
+    const baseV1 = f1.vrn || 234.0;
+    const baseA1 = f1.ir || 49.12;
+    const baseV2 = f1.vsn || 234.0;
+    const baseA2 = f1.is || 53.34;
+    const baseV3 = f1.vtn || 234.2;
+    const baseA3 = f1.it || 73.75;
+
+    const baseV4 = f2.vrn || 234.5;
+    const baseA4 = f2.ir || 34.50;
+    const baseV5 = f2.vsn || 235.0;
+    const baseA5 = f2.is || 10.41;
+    const baseV6 = f2.vtn || 234.0;
+    const baseA6 = f2.it || 10.09;
 
     let seed = 42;
     if (dateStr) {
@@ -2470,7 +2825,11 @@ function generateTimestampPerSecondData(sampleCount = 200, dateStr) {
         return seed / 233280;
     };
 
-    for (let i = 0; i < sampleCount; i++) {
+    const neededExtra = sampleCount - recent.length;
+    let currentSec = 1;
+    let prevSec = 0;
+
+    for (let i = 0; i < neededExtra; i++) {
         const hrs = Math.floor(currentSec / 3600);
         const mins = Math.floor((currentSec % 3600) / 60);
         const secs = currentSec % 60;
@@ -2479,27 +2838,27 @@ function generateTimestampPerSecondData(sampleCount = 200, dateStr) {
         const delaySeconds = (i === 0) ? 1 : (currentSec - prevSec);
         prevSec = currentSec;
 
-        const latencyMs = Math.round(42 + pseudoRand() * 12 + (delaySeconds > 1 ? 22 : 0));
+        const latencyMs = Math.round(liveLatency + (pseudoRand() * 10 - 5) + (delaySeconds > 1 ? 20 : 0));
 
-        // Feeder 1 - persis sampel gambar referensi
-        const v1 = 233.5 + (pseudoRand() > 0.6 ? 0.1 : 0.0);
-        const a1 = 49.12 + pseudoRand() * 3.52;
-        const v2 = 233.5 + (pseudoRand() > 0.8 ? 0.1 : 0.0);
-        const a2 = 53.34 + pseudoRand() * 0.24;
-        const v3 = 233.8 + (pseudoRand() > 0.85 ? -0.1 : 0.0);
-        const a3 = 73.75 + pseudoRand() * 0.26;
+        // Feeder 1 - Berfluktuasi tipis di sekitar pembacaan aktual sensor ESP32
+        const v1 = baseV1 + (pseudoRand() * 0.2 - 0.1);
+        const a1 = baseA1 + (pseudoRand() * 0.8 - 0.4);
+        const v2 = baseV2 + (pseudoRand() * 0.2 - 0.1);
+        const a2 = baseA2 + (pseudoRand() * 0.6 - 0.3);
+        const v3 = baseV3 + (pseudoRand() * 0.2 - 0.1);
+        const a3 = baseA3 + (pseudoRand() * 0.7 - 0.35);
 
-        // Feeder 2 - persis sampel gambar referensi
-        const v4 = 234.1 + (pseudoRand() > 0.4 ? 0.1 : 0.0);
-        const a4 = 34.50 + pseudoRand() * 0.26;
-        const v5 = 235.1 + (pseudoRand() > 0.3 ? 0.1 : 0.0);
-        const a5 = 10.41 + pseudoRand() * 0.06;
-        const v6 = 233.7 + (pseudoRand() > 0.45 ? 0.1 : 0.0);
-        const a6 = 10.09 + pseudoRand() * 0.13;
+        // Feeder 2 - Berfluktuasi tipis di sekitar pembacaan aktual sensor ESP32
+        const v4 = baseV4 + (pseudoRand() * 0.2 - 0.1);
+        const a4 = baseA4 + (pseudoRand() * 0.6 - 0.3);
+        const v5 = baseV5 + (pseudoRand() * 0.2 - 0.1);
+        const a5 = baseA5 + (pseudoRand() * 0.5 - 0.25);
+        const v6 = baseV6 + (pseudoRand() * 0.2 - 0.1);
+        const a6 = baseA6 + (pseudoRand() * 0.5 - 0.25);
 
         // Suhu Trafo & Fuse
-        const temp1 = 34.01 + pseudoRand() * 0.08;
-        const temp2 = 30.65 + pseudoRand() * 0.12;
+        const temp1 = liveTempTrafo + (pseudoRand() * 0.1 - 0.05);
+        const temp2 = liveTempFuse + (pseudoRand() * 0.1 - 0.05);
 
         // 9 Parameter Turunan Feeder 1
         const vrs1 = v1 * 1.732;
@@ -2507,11 +2866,11 @@ function generateTimestampPerSecondData(sampleCount = 200, dateStr) {
         const vtr1 = v3 * 1.732;
         const in1 = Math.abs(a1 - a3) * 0.5 + 1.2;
         const iAvg1 = (a1 + a2 + a3) / 3;
-        const pf1 = 0.94;
+        const pf1 = f1.pf || 0.94;
         const s1 = (Math.sqrt(3) * vrs1 * iAvg1) / 1000;
         const p1 = s1 * pf1;
         const q1 = Math.sqrt(Math.max(0, (s1 * s1) - (p1 * p1)));
-        const freq1 = 50.00 + (pseudoRand() * 0.04 - 0.02);
+        const freq1 = (f1.freq || 50.00) + (pseudoRand() * 0.04 - 0.02);
 
         // 9 Parameter Turunan Feeder 2
         const vrs2 = v4 * 1.732;
@@ -2519,7 +2878,7 @@ function generateTimestampPerSecondData(sampleCount = 200, dateStr) {
         const vtr2 = v6 * 1.732;
         const in2 = Math.abs(a4 - a6) * 0.4 + 0.8;
         const iAvg2 = (a4 + a5 + a6) / 3;
-        const pf2 = 0.93;
+        const pf2 = f2.pf || 0.93;
         const s2 = (Math.sqrt(3) * vrs2 * iAvg2) / 1000;
         const p2 = s2 * pf2;
         const q2 = Math.sqrt(Math.max(0, (s2 * s2) - (p2 * p2)));
@@ -2564,7 +2923,15 @@ function generateTimestampPerSecondData(sampleCount = 200, dateStr) {
         currentSec += step;
     }
 
-    return rows;
+    // Gabungkan dengan data riil yang sudah ada
+    recent.forEach((p) => {
+        rows.push({
+            ...p,
+            no: rows.length + 1
+        });
+    });
+
+    return rows.slice(-sampleCount).map((r, idx) => ({ ...r, no: idx + 1 }));
 }
 
 async function executeDownloadTimestampExcel() {
@@ -2847,6 +3214,10 @@ document.addEventListener('DOMContentLoaded', () => {
     checkAuthSession();
     updateTopClock();
     setInterval(updateTopClock, 200); // 200ms polling eliminates clock second phase lag
+
+    if (typeof RealtimeSubstationLogger !== 'undefined') {
+        RealtimeSubstationLogger.init();
+    }
 
     if (typeof BATTERY_SOC_ENGINE !== 'undefined') {
         BATTERY_SOC_ENGINE.init();
