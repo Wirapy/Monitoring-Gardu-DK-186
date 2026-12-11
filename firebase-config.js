@@ -19,6 +19,10 @@ window.FIREBASE_CONFIG = {
     // Node path di Realtime Database untuk Sistem Sumber Energi Hybrid (PLN, Inverter, PLTS, Baterai)
     hybridPath: "hybrid",
 
+    // URL Web App Google Apps Script untuk sinkronisasi riwayat snapshot 24 jam dari Google Sheets
+    // Contoh: "https://script.google.com/macros/s/AKfycb.../exec"
+    googleScriptUrl: "https://script.google.com/macros/s/AKfycbzN4CYyWsPj5hUQiaOSmaYgXbg-9Mz9c0tDpIbpuoB-aAZbN6zMGiqLCWSptlyhhOVf9Q/exec",
+
     // Interval update simulasi (ms) jika mode simulasi aktif (Zero Delay)
     simulationInterval: 400
 };
