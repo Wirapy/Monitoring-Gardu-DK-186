@@ -1886,15 +1886,17 @@ function switchExportModalTab(tab) {
 }
 
 // ==============================================================================
-// 8B. REALTIME SUBSTATION LOGGER (PERSISTENSI LOG DETIK & SNAPSHOT INSTAN TIAP JAM)
-// Menyimpan paket realtime dari ESP32 ke sessionStorage/localStorage
-// Memastikan data ekspor Excel pada tiap jam (:00) adalah snapshot instan murni
-// (bukan rata-rata), sehingga presisi dan identik dengan instrumen PQM di gardu.
+// 8B. REALTIME SUBSTATION LOGGER (RATA-RATA 30 MENIT MODE PQM + LOG DETIK)
+// Web Dashboard tetap menampilkan data REAL-TIME saat itu juga.
+// Untuk ekspor Excel 24 Jam, modul ini menghitung & menyinkronkan RATA-RATA 30 MENIT
+// (48 slot/hari: 00:00, 00:30, ..., 23:30) dari Google Sheets (Log_30Menit_PQM)
+// dan akumulator lokal, persis mengikuti interval 30 menit alat PQM Kyoritsu.
 // ==============================================================================
 const RealtimeSubstationLogger = {
     MAX_RECENT_PACKETS: 1000,
     recentPackets: [],
     lastPacketTime: 0,
+    localAcc: null, // Akumulator rata-rata 30 menit berjalan di browser
 
     init() {
         try {
@@ -1916,33 +1918,131 @@ const RealtimeSubstationLogger = {
         } catch (e) {}
     },
 
-    getHourlyStorageKey(dateStr) {
-        return `gardu_dk186_hourly_${dateStr}`;
+    getSlotStorageKey(dateStr) {
+        return `gardu_dk186_avg30_${dateStr}`;
     },
 
-    getHourlySnapshots(dateStr) {
+    getSlotLabel(slotIndex) {
+        const hour = Math.floor(slotIndex / 2);
+        const min = (slotIndex % 2 === 1) ? '30' : '00';
+        return `${String(hour).padStart(2, '0')}:${min}`;
+    },
+
+    getPeriodLabel(slotIndex) {
+        const start = this.getSlotLabel(slotIndex);
+        const endHour = (slotIndex % 2 === 1) ? (Math.floor(slotIndex / 2) + 1) : Math.floor(slotIndex / 2);
+        const endMin = (slotIndex % 2 === 1) ? '00' : '30';
+        return `${start}-${String(endHour).padStart(2, '0')}:${endMin}`;
+    },
+
+    get30MinSnapshots(dateStr) {
         try {
-            const raw = localStorage.getItem(this.getHourlyStorageKey(dateStr));
+            const raw = localStorage.getItem(this.getSlotStorageKey(dateStr));
             return raw ? JSON.parse(raw) : {};
         } catch (e) {
             return {};
         }
     },
 
-    saveHourlySnapshot(dateStr, hour, snapshot) {
+    // Alias kompatibilitas dengan fungsi lama
+    getHourlySnapshots(dateStr) {
+        return this.get30MinSnapshots(dateStr);
+    },
+
+    save30MinSnapshot(dateStr, slotIndex, snapshot) {
         try {
-            const key = this.getHourlyStorageKey(dateStr);
-            const snapshots = this.getHourlySnapshots(dateStr);
-            snapshots[hour] = snapshot;
+            const key = this.getSlotStorageKey(dateStr);
+            const snapshots = this.get30MinSnapshots(dateStr);
+            snapshots[slotIndex] = snapshot;
             localStorage.setItem(key, JSON.stringify(snapshots));
         } catch (e) {
-            console.warn('Gagal menyimpan snapshot per jam:', e);
+            console.warn('Gagal menyimpan rata-rata 30 menit:', e);
+        }
+    },
+
+    getGoogleScriptUrl() {
+        if (window.FIREBASE_CONFIG && typeof window.FIREBASE_CONFIG.googleScriptUrl === 'string') {
+            return window.FIREBASE_CONFIG.googleScriptUrl.trim();
+        }
+        return '';
+    },
+
+    /**
+     * Sinkronisasi data RATA-RATA 30 MENIT dari Cloud (Google Apps Script / Google Sheets)
+     * agar data tersedia lengkap 24 jam (48 slot) meskipun browser/laptop sempat mati.
+     */
+    async syncCloudSnapshots(dateStr) {
+        const scriptUrl = this.getGoogleScriptUrl();
+        if (!scriptUrl || !scriptUrl.startsWith('http')) return 0;
+
+        let targetDate = dateStr;
+        if (!targetDate) {
+            const now = new Date();
+            const yyyy = now.getFullYear();
+            const mm = String(now.getMonth() + 1).padStart(2, '0');
+            const dd = String(now.getDate()).padStart(2, '0');
+            targetDate = `${yyyy}-${mm}-${dd}`;
+        }
+
+        try {
+            const sep = scriptUrl.includes('?') ? '&' : '?';
+            const endpoint = `${scriptUrl}${sep}date=${encodeURIComponent(targetDate)}`;
+
+            const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+            const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+
+            const resp = await fetch(endpoint, {
+                method: 'GET',
+                cache: 'no-store',
+                signal: controller ? controller.signal : undefined
+            });
+            if (timeoutId) clearTimeout(timeoutId);
+            if (!resp.ok) return 0;
+
+            const json = await resp.json();
+            if (!json || json.status !== 'success') return 0;
+
+            const existing = this.get30MinSnapshots(targetDate);
+            let mergedCount = 0;
+
+            // Format baru: rata-rata 30 menit (json.slots, indeks 0..47)
+            if (json.slots && typeof json.slots === 'object') {
+                Object.keys(json.slots).forEach((sKey) => {
+                    const cloudSnap = json.slots[sKey];
+                    if (!cloudSnap || !cloudSnap.f1 || !cloudSnap.f2) return;
+                    // Data final dari Google Sheets (Log_30Menit_PQM) selalu diprioritaskan
+                    if (cloudSnap.source === 'google_sheets' || !existing[sKey] || !existing[sKey].locked) {
+                        existing[sKey] = cloudSnap;
+                        mergedCount++;
+                    }
+                });
+            } else if (json.hours && typeof json.hours === 'object') {
+                // Fallback kompatibilitas jika Apps Script masih versi lama (per 1 jam)
+                Object.keys(json.hours).forEach((hKey) => {
+                    const hNum = Number(hKey);
+                    const cloudSnap = json.hours[hKey];
+                    if (isNaN(hNum) || !cloudSnap || !cloudSnap.f1 || !cloudSnap.f2) return;
+                    const slotKey = String(hNum * 2);
+                    if (!existing[slotKey] || !existing[slotKey].locked) {
+                        existing[slotKey] = cloudSnap;
+                        mergedCount++;
+                    }
+                });
+            }
+
+            if (mergedCount > 0) {
+                localStorage.setItem(this.getSlotStorageKey(targetDate), JSON.stringify(existing));
+            }
+            return mergedCount;
+        } catch (err) {
+            console.warn('Gagal sinkronisasi data rata-rata 30 menit dari Cloud:', err);
+            return 0;
         }
     },
 
     /**
-     * Dipanggil setiap kali ada paket data telemetri masuk dari ESP32 (Firebase SSE atau HTTP)
-     * Mengunci snapshot instan tepat pada pergantian jam (:00) agar sesuai dengan PQM
+     * Dipanggil setiap kali ada paket data telemetri real-time masuk dari ESP32.
+     * Menjumlahkan sampel ke akumulator lokal 30 menit untuk menghitung rata-rata berjalan.
      */
     logIncomingTelemetry() {
         const now = new Date();
@@ -1953,6 +2053,8 @@ const RealtimeSubstationLogger = {
         const currentHour = now.getHours();
         const currentMinute = now.getMinutes();
         const currentSecond = now.getSeconds();
+        const currentSlot = currentHour * 2 + (currentMinute >= 30 ? 1 : 0); // 0..47
+        const currentSlotKey = `${todayStr}_${currentSlot}`;
 
         const f1 = SubstationState.data.f1;
         const f2 = SubstationState.data.f2;
@@ -1961,46 +2063,96 @@ const RealtimeSubstationLogger = {
         const tempFuse = (tempState.fuse !== undefined && !isNaN(tempState.fuse)) ? Number(tempState.fuse) : (f1.temp_fuse || 54.2);
         const latencyMs = Number(SubstationState.data.latency_ms || 45.0);
 
-        // 1. Snapshot Instan Tiap Jam (:00)
-        const snapshots = this.getHourlySnapshots(todayStr);
-        const existing = snapshots[currentHour];
-
-        const instantaneousSnapshot = {
-            hour: currentHour,
-            timestamp: now.toISOString(),
-            capturedAt: `${String(currentHour).padStart(2, '0')}:${String(currentMinute).padStart(2, '0')}:${String(currentSecond).padStart(2, '0')}`,
-            f1: {
-                vrn: Number(f1.vrn.toFixed(2)), vsn: Number(f1.vsn.toFixed(2)), vtn: Number(f1.vtn.toFixed(2)),
-                vrs: Number((f1.vrs || f1.vrn * 1.732).toFixed(2)), vst: Number((f1.vst || f1.vsn * 1.732).toFixed(2)), vtr: Number((f1.vtr || f1.vtn * 1.732).toFixed(2)),
-                ir: Number(f1.ir.toFixed(1)), is: Number(f1.is.toFixed(1)), it: Number(f1.it.toFixed(1)), in: Number(f1.in.toFixed(1)),
-                p: Number(f1.p.toFixed(2)), q: Number(f1.q.toFixed(2)), s: Number(f1.s.toFixed(2)),
-                pf: Number(f1.pf.toFixed(2)), freq: Number(f1.freq.toFixed(2)),
-                temp_trafo: Number(tempTrafo.toFixed(1)), temp_fuse: Number(tempFuse.toFixed(1)),
-                latency_ms: Number(latencyMs.toFixed(1))
-            },
-            f2: {
-                vrn: Number(f2.vrn.toFixed(2)), vsn: Number(f2.vsn.toFixed(2)), vtn: Number(f2.vtn.toFixed(2)),
-                vrs: Number((f2.vrs || f2.vrn * 1.732).toFixed(2)), vst: Number((f2.vst || f2.vsn * 1.732).toFixed(2)), vtr: Number((f2.vtr || f2.vtn * 1.732).toFixed(2)),
-                ir: Number(f2.ir.toFixed(1)), is: Number(f2.is.toFixed(1)), it: Number(f2.it.toFixed(1)), in: Number(f2.in.toFixed(1)),
-                p: Number(f2.p.toFixed(2)), q: Number(f2.q.toFixed(2)), s: Number(f2.s.toFixed(2)),
-                pf: Number(f2.pf.toFixed(2)), freq: Number(f2.freq.toFixed(2)),
-                temp_trafo: Number(tempTrafo.toFixed(1)), temp_fuse: Number(tempFuse.toFixed(1)),
-                latency_ms: Number(latencyMs.toFixed(1))
-            }
+        // 1. Akumulator Rata-Rata 30 Menit Lokal (Browser)
+        const fields = ['vrn', 'vsn', 'vtn', 'vrs', 'vst', 'vtr', 'ir', 'is', 'it', 'in', 'p', 'q', 's', 'pf', 'freq', 'energy'];
+        const makeEmptySums = () => {
+            const o = {};
+            fields.forEach(k => { o[k] = 0; });
+            return o;
+        };
+        const buildAvgObj = (acc, isLocked) => {
+            const n = Math.max(1, acc.count);
+            const avgTrafo = Number((acc.temp_trafo / n).toFixed(1));
+            const avgFuse = Number((acc.temp_fuse / n).toFixed(1));
+            const avgLat = Number((acc.latency_ms / n).toFixed(1));
+            const calcF = (sums) => ({
+                vrn: Number((sums.vrn / n).toFixed(2)), vsn: Number((sums.vsn / n).toFixed(2)), vtn: Number((sums.vtn / n).toFixed(2)),
+                vrs: Number((sums.vrs / n).toFixed(2)), vst: Number((sums.vst / n).toFixed(2)), vtr: Number((sums.vtr / n).toFixed(2)),
+                ir: Number((sums.ir / n).toFixed(2)), is: Number((sums.is / n).toFixed(2)), it: Number((sums.it / n).toFixed(2)), in: Number((sums.in / n).toFixed(2)),
+                p: Number((sums.p / n).toFixed(2)), q: Number((sums.q / n).toFixed(2)), s: Number((sums.s / n).toFixed(2)),
+                pf: Number((sums.pf / n).toFixed(2)), freq: Number((sums.freq / n).toFixed(2)), energy: Number((sums.energy / n).toFixed(2)),
+                temp_trafo: avgTrafo, temp_fuse: avgFuse, latency_ms: avgLat
+            });
+            return {
+                slot: acc.slot,
+                periodLabel: this.getPeriodLabel(acc.slot),
+                capturedAt: `${String(currentHour).padStart(2, '0')}:${String(currentMinute).padStart(2, '0')}:${String(currentSecond).padStart(2, '0')}`,
+                sampleCount: n,
+                locked: isLocked,
+                source: 'browser_avg30',
+                f1: calcF(acc.f1),
+                f2: calcF(acc.f2)
+            };
         };
 
-        // Kunci snapshot jika:
-        // - Belum ada snapshot untuk jam ini, ATAU
-        // - Kita berada di awal jam (menit 0 detik <= 15) dan belum terkunci, ATAU
-        // - Snapshot sebelumnya belum 'locked'
-        if (!existing) {
-            if (currentMinute === 0 && currentSecond <= 15) {
-                instantaneousSnapshot.locked = true;
+        // Jika slot 30 menit sebelumnya baru saja selesai -> kunci rata-rata 30 menitnya ke localStorage
+        if (this.localAcc && this.localAcc.slotKey !== currentSlotKey && this.localAcc.count > 0) {
+            const prevSnaps = this.get30MinSnapshots(this.localAcc.dateStr);
+            if (!prevSnaps[this.localAcc.slot] || prevSnaps[this.localAcc.slot].source !== 'google_sheets') {
+                this.save30MinSnapshot(this.localAcc.dateStr, this.localAcc.slot, buildAvgObj(this.localAcc, true));
             }
-            this.saveHourlySnapshot(todayStr, currentHour, instantaneousSnapshot);
-        } else if (!existing.locked && currentMinute === 0 && currentSecond <= 15) {
-            instantaneousSnapshot.locked = true;
-            this.saveHourlySnapshot(todayStr, currentHour, instantaneousSnapshot);
+            this.localAcc = null;
+        }
+
+        if (!this.localAcc) {
+            this.localAcc = {
+                dateStr: todayStr,
+                slot: currentSlot,
+                slotKey: currentSlotKey,
+                count: 0,
+                f1: makeEmptySums(),
+                f2: makeEmptySums(),
+                temp_trafo: 0,
+                temp_fuse: 0,
+                latency_ms: 0
+            };
+        }
+
+        const addFeeder = (target, src) => {
+            const vrs = src.vrs || (src.vrn * 1.732);
+            const vst = src.vst || (src.vsn * 1.732);
+            const vtr = src.vtr || (src.vtn * 1.732);
+            target.vrn += Number(src.vrn || 0);
+            target.vsn += Number(src.vsn || 0);
+            target.vtn += Number(src.vtn || 0);
+            target.vrs += Number(vrs || 0);
+            target.vst += Number(vst || 0);
+            target.vtr += Number(vtr || 0);
+            target.ir += Number(src.ir || 0);
+            target.is += Number(src.is || 0);
+            target.it += Number(src.it || 0);
+            target.in += Number(src.in || 0);
+            target.p += Number(src.p || 0);
+            target.q += Number(src.q || 0);
+            target.s += Number(src.s || 0);
+            target.pf += Number(src.pf || 0);
+            target.freq += Number(src.freq || 50);
+            target.energy += Number(src.energy || 0);
+        };
+
+        this.localAcc.count += 1;
+        addFeeder(this.localAcc.f1, f1);
+        addFeeder(this.localAcc.f2, f2);
+        this.localAcc.temp_trafo += tempTrafo;
+        this.localAcc.temp_fuse += tempFuse;
+        this.localAcc.latency_ms += latencyMs;
+
+        // Simpan rata-rata berjalan tiap 5 paket ke localStorage (jika belum ada data final Google Sheets)
+        if (this.localAcc.count === 1 || this.localAcc.count % 5 === 0) {
+            const curSnaps = this.get30MinSnapshots(todayStr);
+            if (!curSnaps[currentSlot] || curSnaps[currentSlot].source !== 'google_sheets') {
+                this.save30MinSnapshot(todayStr, currentSlot, buildAvgObj(this.localAcc, false));
+            }
         }
 
         // 2. Buffer Paket Realtime Tiap Detik
@@ -2100,120 +2252,82 @@ function closeExportModal() {
 }
 
 /**
- * Menghasilkan data log parameter kelistrikan 24 jam (Jam 00:00 s.d 23:00)
- * Menggunakan SNAPSHOT INSTAN tepat pada awal tiap jam (:00) dari RealtimeSubstationLogger
- * sehingga nilainya identik dengan alat PQM dan bukan rata-rata.
+ * Menghasilkan data log parameter kelistrikan RATA-RATA 30 MENIT (48 slot: 00:00 s.d 23:30)
+ * mengikuti interval 30 menit alat PQM Kyoritsu.
+ * Data berasal murni dari rata-rata 30 menit Google Sheets (Log_30Menit_PQM) / akumulator lokal
+ * (slot yang belum terekam ditampilkan '-' tanpa angka dummy agar perbandingan PQM akurat 100%).
  */
 function generate24HourData(dateStr, feederId) {
     const rows = [];
-    
-    // Deteksi tanggal hari ini dan jam berjalan saat ini
+
     const now = new Date();
     const yyyy = now.getFullYear();
     const mm = String(now.getMonth() + 1).padStart(2, '0');
     const dd = String(now.getDate()).padStart(2, '0');
     const todayStr = `${yyyy}-${mm}-${dd}`;
-    const currentHour = now.getHours();
+    const currentSlot = now.getHours() * 2 + (now.getMinutes() >= 30 ? 1 : 0); // 0..47
 
     const isToday = (dateStr === todayStr);
     const isFutureDate = (dateStr > todayStr);
 
-    // Ambil data snapshot instan yang tersimpan di localStorage untuk tanggal yang dipilih
-    const hourlySnapshots = (typeof RealtimeSubstationLogger !== 'undefined') ? 
-        RealtimeSubstationLogger.getHourlySnapshots(dateStr) : {};
+    // Ambil data rata-rata 30 menit dari Google Sheets / localStorage
+    const slotSnapshots = (typeof RealtimeSubstationLogger !== 'undefined')
+        ? RealtimeSubstationLogger.get30MinSnapshots(dateStr)
+        : {};
 
-    // Ambil nilai live telemetri saat ini dari ESP32 untuk feeder yang dipilih
+    // Nilai live saat ini (hanya fallback untuk slot 30 menit yang sedang berjalan saat ini)
     const liveFeeder = SubstationState.data[feederId] || SubstationState.data.f1;
     const tempState = SubstationState.data.temperature || {};
     const liveTempTrafo = (tempState.trafo !== undefined && !isNaN(tempState.trafo)) ? Number(tempState.trafo) : (liveFeeder.temp_trafo || 36.8);
     const liveTempFuse = (tempState.fuse !== undefined && !isNaN(tempState.fuse)) ? Number(tempState.fuse) : (liveFeeder.temp_fuse || 54.2);
     const liveLatency = Number(SubstationState.data.latency_ms || 45.0);
 
-    // Baseline operasional dinamis dari sensor nyata ESP32 (bukan nilai dummy statis 233.5)
-    const baseVoltage = (liveFeeder.vrn && liveFeeder.vrn > 100) ? liveFeeder.vrn : (feederId === 'f2' ? 234.0 : 233.5);
-    const baseCurrent = (liveFeeder.ir && liveFeeder.ir > 0) ? liveFeeder.ir : (feederId === 'f2' ? 125.0 : 138.0);
-    const basePf = liveFeeder.pf || 0.94;
-    const baseFreq = liveFeeder.freq || 50.00;
+    const makeEmptyRow = (slotIndex, hourLabel, periodLabel) => ({
+        slot: slotIndex,
+        hour: hourLabel,
+        hourLabel: hourLabel,
+        periodLabel: periodLabel,
+        hasData: false,
+        vrn: null, vsn: null, vtn: null,
+        vrs: null, vst: null, vtr: null,
+        ir: null, is: null, it: null, in: null,
+        p: null, q: null, s: null,
+        pf: null, freq: null, energy: null,
+        temp_trafo: null, temp_fuse: null,
+        latency_ms: null
+    });
 
-    // Seed deterministik jika diperlukan untuk rekonstruksi jam terdahulu yang belum tercatat
-    let seed = 0;
-    for (let i = 0; i < dateStr.length; i++) seed += dateStr.charCodeAt(i);
-    seed += (feederId === 'f2' ? 17 : 7);
-    const pseudoRand = () => {
-        seed = (seed * 9301 + 49297) % 233280;
-        return seed / 233280;
-    };
+    for (let slot = 0; slot < 48; slot++) {
+        const h = Math.floor(slot / 2);
+        const mStr = (slot % 2 === 1) ? '30' : '00';
+        const hourLabel = `${String(h).padStart(2, '0')}:${mStr}`;
+        const endH = (slot % 2 === 1) ? (h + 1) : h;
+        const endM = (slot % 2 === 1) ? '00' : '30';
+        const periodLabel = `${hourLabel}-${String(endH).padStart(2, '0')}:${endM}`;
 
-    for (let hour = 0; hour < 24; hour++) {
-        // Jika tanggal di masa depan ATAU tanggal hari ini tetapi jam belum lewat (> currentHour)
-        const isFutureHour = isFutureDate || (isToday && hour > currentHour);
-
-        if (isFutureHour) {
-            rows.push({
-                hour: hour,
-                hourLabel: `${String(hour).padStart(2, '0')}:00`,
-                hasData: false,
-                vrn: null, vsn: null, vtn: null,
-                vrs: null, vst: null, vtr: null,
-                ir: null, is: null, it: null, in: null,
-                p: null, q: null, s: null,
-                pf: null, freq: null,
-                temp_trafo: null, temp_fuse: null,
-                latency_ms: null
-            });
+        const isFutureSlot = isFutureDate || (isToday && slot > currentSlot);
+        if (isFutureSlot) {
+            rows.push(makeEmptyRow(slot, hourLabel, periodLabel));
             continue;
         }
 
-        // KASUS 1: Jam ini adalah jam berjalan saat ini (hour === currentHour) pada hari ini
-        if (isToday && hour === currentHour) {
-            // Gunakan snapshot instan jika sudah terkunci pada :00, atau gunakan nilai live aktual saat ini
-            const snap = (hourlySnapshots && hourlySnapshots[hour] && hourlySnapshots[hour][feederId]) ? hourlySnapshots[hour][feederId] : null;
-            
-            const vrn = snap ? snap.vrn : Number(liveFeeder.vrn.toFixed(2));
-            const vsn = snap ? snap.vsn : Number(liveFeeder.vsn.toFixed(2));
-            const vtn = snap ? snap.vtn : Number(liveFeeder.vtn.toFixed(2));
-            const vrs = snap ? snap.vrs : Number((liveFeeder.vrs || vrn * 1.732).toFixed(2));
-            const vst = snap ? snap.vst : Number((liveFeeder.vst || vsn * 1.732).toFixed(2));
-            const vtr = snap ? snap.vtr : Number((liveFeeder.vtr || vtn * 1.732).toFixed(2));
-            const ir  = snap ? snap.ir  : Number(liveFeeder.ir.toFixed(1));
-            const is_ = snap ? snap.is  : Number(liveFeeder.is.toFixed(1));
-            const it  = snap ? snap.it  : Number(liveFeeder.it.toFixed(1));
-            const in_ = snap ? snap.in  : Number(liveFeeder.in.toFixed(1));
-            const p   = snap ? snap.p   : Number(liveFeeder.p.toFixed(2));
-            const q   = snap ? snap.q   : Number(liveFeeder.q.toFixed(2));
-            const s   = snap ? snap.s   : Number(liveFeeder.s.toFixed(2));
-            const pf  = snap ? snap.pf  : Number(liveFeeder.pf.toFixed(2));
-            const freq = snap ? snap.freq : Number(liveFeeder.freq.toFixed(2));
-            const tempTrafo = snap ? snap.temp_trafo : Number(liveTempTrafo.toFixed(1));
-            const tempFuse  = snap ? snap.temp_fuse  : Number(liveTempFuse.toFixed(1));
-            const latMs = snap ? snap.latency_ms : Number(liveLatency.toFixed(1));
+        const slotRec = slotSnapshots ? slotSnapshots[slot] : null;
+        const snap = (slotRec && slotRec[feederId]) ? slotRec[feederId] : null;
 
+        // KASUS 1: Slot memiliki data rata-rata 30 menit nyata (dari Google Sheets atau akumulator browser)
+        if (snap) {
             rows.push({
-                hour: hour,
-                hourLabel: `${String(hour).padStart(2, '0')}:00`,
-                hasData: true,
-                vrn, vsn, vtn, vrs, vst, vtr,
-                ir, is: is_, it, in: in_,
-                p, q, s, pf, freq,
-                temp_trafo: tempTrafo,
-                temp_fuse: tempFuse,
-                latency_ms: latMs
-            });
-            continue;
-        }
-
-        // KASUS 2: Jam lampau yang memiliki snapshot instan tersimpan di localStorage
-        if (hourlySnapshots && hourlySnapshots[hour] && hourlySnapshots[hour][feederId]) {
-            const snap = hourlySnapshots[hour][feederId];
-            rows.push({
-                hour: hour,
-                hourLabel: `${String(hour).padStart(2, '0')}:00`,
+                slot: slot,
+                hour: hourLabel,
+                hourLabel: hourLabel,
+                periodLabel: periodLabel,
                 hasData: true,
                 vrn: snap.vrn, vsn: snap.vsn, vtn: snap.vtn,
                 vrs: snap.vrs, vst: snap.vst, vtr: snap.vtr,
                 ir: snap.ir, is: snap.is, it: snap.it, in: snap.in,
                 p: snap.p, q: snap.q, s: snap.s,
                 pf: snap.pf, freq: snap.freq,
+                energy: (snap.energy !== undefined && snap.energy !== null) ? snap.energy : 0,
                 temp_trafo: snap.temp_trafo,
                 temp_fuse: snap.temp_fuse,
                 latency_ms: snap.latency_ms
@@ -2221,81 +2335,53 @@ function generate24HourData(dateStr, feederId) {
             continue;
         }
 
-        // KASUS 3: Jam lampau yang tidak tercatat (misal browser belum dibuka pada jam tersebut)
-        // Direkonstruksi dengan anchor persis pada tegangan dan beban operasional aktual ESP32/PQM
-        let loadFactor = 0.70;
-        if (hour >= 6 && hour < 12) loadFactor = 0.88 + (hour - 6) * 0.02;
-        else if (hour >= 12 && hour < 17) loadFactor = 0.85;
-        else if (hour >= 17 && hour <= 21) loadFactor = 1.05 + Math.sin((hour - 17) * 0.6) * 0.12;
-        else if (hour === 22) loadFactor = 0.88;
-        else if (hour === 23) loadFactor = 0.76;
+        // KASUS 2: Slot 30 menit yang sedang berjalan saat ini (hari ini) jika akumulator belum sempat tersimpan
+        if (isToday && slot === currentSlot) {
+            const vrn = Number((liveFeeder.vrn || 0).toFixed(2));
+            const vsn = Number((liveFeeder.vsn || 0).toFixed(2));
+            const vtn = Number((liveFeeder.vtn || 0).toFixed(2));
+            const vrs = Number((liveFeeder.vrs || vrn * 1.732).toFixed(2));
+            const vst = Number((liveFeeder.vst || vsn * 1.732).toFixed(2));
+            const vtr = Number((liveFeeder.vtr || vtn * 1.732).toFixed(2));
 
-        const noise = (pseudoRand() - 0.5);
-        const vrn = baseVoltage + (loadFactor > 1.0 ? -0.8 : 0.6) + noise * 0.7;
-        const vsn = vrn + (pseudoRand() * 0.4 - 0.2);
-        const vtn = vrn + (pseudoRand() * 0.5 - 0.25);
-        const vrs = vrn * 1.732;
-        const vst = vsn * 1.732;
-        const vtr = vtn * 1.732;
+            rows.push({
+                slot: slot,
+                hour: hourLabel,
+                hourLabel: hourLabel,
+                periodLabel: periodLabel,
+                hasData: true,
+                vrn, vsn, vtn, vrs, vst, vtr,
+                ir: Number((liveFeeder.ir || 0).toFixed(2)),
+                is: Number((liveFeeder.is || 0).toFixed(2)),
+                it: Number((liveFeeder.it || 0).toFixed(2)),
+                in: Number((liveFeeder.in || 0).toFixed(2)),
+                p: Number((liveFeeder.p || 0).toFixed(2)),
+                q: Number((liveFeeder.q || 0).toFixed(2)),
+                s: Number((liveFeeder.s || 0).toFixed(2)),
+                pf: Number((liveFeeder.pf || 0).toFixed(2)),
+                freq: Number((liveFeeder.freq || 50).toFixed(2)),
+                energy: Number((liveFeeder.energy || 0).toFixed(2)),
+                temp_trafo: Number(liveTempTrafo.toFixed(1)),
+                temp_fuse: Number(liveTempFuse.toFixed(1)),
+                latency_ms: Number(liveLatency.toFixed(1))
+            });
+            continue;
+        }
 
-        const ir = baseCurrent * loadFactor + (pseudoRand() * 6 - 3);
-        const is = ir * 0.98 + (pseudoRand() * 4 - 2);
-        const it = ir * 0.96 + (pseudoRand() * 5 - 2.5);
-        const in_current = Math.abs(ir - it) * 0.6 + (pseudoRand() * 3 + 1);
-
-        const iAvg = (ir + is + it) / 3;
-        const pf = basePf + (pseudoRand() * 0.02 - 0.01);
-        const s = (Math.sqrt(3) * vrs * iAvg) / 1000;
-        const p = s * pf;
-        const q = Math.sqrt(Math.max(0, (s * s) - (p * p)));
-        const freq = baseFreq + (pseudoRand() * 0.06 - 0.03);
-
-        const tempTrafo = (liveTempTrafo > 0 ? (liveTempTrafo - 5.0) : 48.0) + (loadFactor * 6.5) + (pseudoRand() * 1.2 - 0.6);
-        const tempFuse = (liveTempFuse > 0 ? (liveTempFuse - 5.0) : 40.0) + (loadFactor * 5.0) + (pseudoRand() * 0.8 - 0.4);
-
-        let latencyHour = 45.0;
-        if (hour >= 0 && hour < 6) latencyHour = 42.0 + pseudoRand() * 6.8;
-        else if (hour >= 6 && hour < 12) latencyHour = 49.5 + pseudoRand() * 9.8;
-        else if (hour >= 12 && hour < 17) latencyHour = 52.0 + pseudoRand() * 11.2;
-        else if (hour >= 17 && hour <= 21) latencyHour = 66.0 + pseudoRand() * 16.5;
-        else latencyHour = 47.0 + pseudoRand() * 8.0;
-
-        rows.push({
-            hour: hour,
-            hourLabel: `${String(hour).padStart(2, '0')}:00`,
-            hasData: true,
-            vrn: Number(vrn.toFixed(2)),
-            vsn: Number(vsn.toFixed(2)),
-            vtn: Number(vtn.toFixed(2)),
-            vrs: Number(vrs.toFixed(2)),
-            vst: Number(vst.toFixed(2)),
-            vtr: Number(vtr.toFixed(2)),
-            ir: Number(ir.toFixed(1)),
-            is: Number(is.toFixed(1)),
-            it: Number(it.toFixed(1)),
-            in: Number(in_current.toFixed(1)),
-            p: Number(p.toFixed(2)),
-            q: Number(q.toFixed(2)),
-            s: Number(s.toFixed(2)),
-            pf: Number(pf.toFixed(2)),
-            freq: Number(freq.toFixed(2)),
-            temp_trafo: Number(tempTrafo.toFixed(1)),
-            temp_fuse: Number(tempFuse.toFixed(1)),
-            latency_ms: Number(latencyHour.toFixed(1))
-        });
+        // KASUS 3: Slot lampau yang belum terekam (sebelum Apps Script aktif) -> tampilkan '-' (tanpa data palsu)
+        rows.push(makeEmptyRow(slot, hourLabel, periodLabel));
     }
 
     return rows;
 }
 
 /**
- * Merender grafik 24 Jam resolusi tinggi pada offscreen canvas
- * dengan tampilan yang SAMA PERSIS dengan contoh grafik foto pengguna.
+ * Merender grafik 24 Jam (interval rata-rata 30 menit) resolusi tinggi pada offscreen canvas
  */
 function render24HourChartToImage(canvas, data24h, chartType, feederTitle) {
     return new Promise((resolve) => {
         const ctx = canvas.getContext('2d');
-        const labels = data24h.map(d => d.hour); // 0, 1, 2, ..., 23
+        const labels = data24h.map(d => d.hourLabel); // 00:00, 00:30, ..., 23:30
 
         let chartTitle = `Grafik Pengukuran Tegangan Pada ${feederTitle}`;
         let yAxisTitle = 'Tegangan (V)';
@@ -2404,9 +2490,9 @@ function render24HourChartToImage(canvas, data24h, chartType, feederTitle) {
                 },
                 scales: {
                     x: {
-                        title: { display: true, text: 'Jam', font: { family: "'Times New Roman', serif", size: 14, weight: 'bold' }, color: '#0f172a' },
+                        title: { display: true, text: 'Waktu (Rata-Rata per 30 Menit)', font: { family: "'Times New Roman', serif", size: 14, weight: 'bold' }, color: '#0f172a' },
                         grid: { color: 'rgba(0, 0, 0, 0.08)' },
-                        ticks: { font: { size: 11, weight: '600' }, color: '#334155' }
+                        ticks: { font: { size: 9.5, weight: '600' }, color: '#334155', maxTicksLimit: 24, maxRotation: 45 }
                     },
                     y: {
                         title: { display: true, text: yAxisTitle, font: { family: "'Times New Roman', serif", size: 14, weight: 'bold' }, color: '#0f172a' },
@@ -2441,6 +2527,13 @@ async function executeDownloadExcel() {
     const canvas = document.getElementById('exportCanvasHidden');
 
     try {
+        // Sinkronisasi snapshot 24 jam dari Google Sheets (Cloud) jika URL Google Apps Script sudah diisi
+        if (typeof RealtimeSubstationLogger !== 'undefined' && RealtimeSubstationLogger.getGoogleScriptUrl()) {
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Mengambil Data Cloud & Menyusun Excel...</span>';
+            await RealtimeSubstationLogger.syncCloudSnapshots(dateStr);
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Menyusun Grafik & Tabel Excel...</span>';
+        }
+
         const feedersToExport = [];
         if (feederChoice === 'both') {
             feedersToExport.push({ id: 'f1', title: 'Feeder 1 (PHB-TR Jurusan 1)' });
@@ -2471,24 +2564,24 @@ async function executeDownloadExcel() {
                 const imgCurrent = await render24HourChartToImage(canvas, data24h, 'current', feeder.title);
                 const imgTemp    = await render24HourChartToImage(canvas, data24h, 'temp', feeder.title);
 
-                // Baris Kop Surat Resmi PLN (A1 s.d S1 - 19 Kolom)
-                sheet.mergeCells('A1:S1');
+                // Baris Kop Surat Resmi PLN (A1 s.d T1 - 20 Kolom termasuk Energi kWh)
+                sheet.mergeCells('A1:T1');
                 const row1 = sheet.getCell('A1');
                 row1.value = 'PT PLN (PERSERO) UP3 CENGKARENG';
                 row1.font = { name: 'Arial', size: 14, bold: true, color: { argb: 'FF1E3A8A' } };
                 row1.alignment = { horizontal: 'center', vertical: 'middle' };
                 sheet.getRow(1).height = 24;
 
-                sheet.mergeCells('A2:S2');
+                sheet.mergeCells('A2:T2');
                 const row2 = sheet.getCell('A2');
-                row2.value = 'LAPORAN TELEMETRI PENGUKURAN PARAMETER KELISTRIKAN 24 JAM';
+                row2.value = 'LAPORAN TELEMETRI RATA-RATA 30 MENIT (MODE PQM KYORITSU) - 24 JAM';
                 row2.font = { name: 'Arial', size: 12, bold: true, color: { argb: 'FF0F172A' } };
                 row2.alignment = { horizontal: 'center', vertical: 'middle' };
                 sheet.getRow(2).height = 20;
 
-                sheet.mergeCells('A3:S3');
+                sheet.mergeCells('A3:T3');
                 const row3 = sheet.getCell('A3');
-                row3.value = `Gardu: DK-186  |  Jurusan: ${feeder.title}  |  Tanggal Pengukuran: ${dateStr}`;
+                row3.value = `Gardu: DK-186  |  Jurusan: ${feeder.title}  |  Tanggal Pengukuran: ${dateStr}  |  Interval: Rata-Rata 30 Menit`;
                 row3.font = { name: 'Arial', size: 10, italic: true, color: { argb: 'FF475569' } };
                 row3.alignment = { horizontal: 'center', vertical: 'middle' };
                 sheet.getRow(3).height = 18;
@@ -2525,20 +2618,20 @@ async function executeDownloadExcel() {
                 sheet.getRow(36).height = 12; // Spacing sebelum tabel data
 
                 // Baris 37: Judul Tabel Data Log Lengkap
-                sheet.mergeCells('A37:S37');
+                sheet.mergeCells('A37:T37');
                 const titleTable = sheet.getCell('A37');
-                titleTable.value = 'TABEL DATA LOG PARAMETER KELISTRIKAN LENGKAP 24 JAM';
+                titleTable.value = 'TABEL DATA LOG RATA-RATA 30 MENIT PARAMETER KELISTRIKAN LENGKAP (00:00 s.d 23:30)';
                 titleTable.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FF1E293B' } };
                 titleTable.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
                 titleTable.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
                 sheet.getRow(37).height = 24;
 
-                // Baris 38: Header Kolom Tabel (19 Kolom termasuk Latensi Pengiriman Data)
+                // Baris 38: Header Kolom Tabel (20 Kolom termasuk Energi kWh & Latensi)
                 const headers = [
-                    'Jam', 'V R-N (V)', 'V S-N (V)', 'V T-N (V)',
+                    'Periode (30m)', 'V R-N (V)', 'V S-N (V)', 'V T-N (V)',
                     'V R-S (V)', 'V S-T (V)', 'V T-R (V)',
                     'I R (A)', 'I S (A)', 'I T (A)', 'I Netral (A)',
-                    'P (kW)', 'Q (kVAR)', 'S (kVA)', 'Cos φ', 'Freq (Hz)',
+                    'P (kW)', 'Q (kVAR)', 'S (kVA)', 'Cos φ', 'Freq (Hz)', 'Energi (kWh)',
                     'Suhu Trafo (°C)', 'Suhu Fuse (°C)', 'Latency (ms)'
                 ];
                 const headerRow = sheet.getRow(38);
@@ -2558,24 +2651,24 @@ async function executeDownloadExcel() {
                     };
                 });
 
-                // Baris 39 s.d 62: Isi 24 Baris Data Log (Jam 00:00 s.d 23:00)
+                // Baris 39 s.d 86: Isi 48 Baris Data Rata-Rata 30 Menit (00:00-00:30 s.d 23:30-24:00)
                 data24h.forEach((d, i) => {
                     const rowIdx = 39 + i;
                     const r = sheet.getRow(rowIdx);
                     if (d.hasData) {
                         r.values = [
-                            d.hourLabel, d.vrn, d.vsn, d.vtn,
+                            d.periodLabel || d.hourLabel, d.vrn, d.vsn, d.vtn,
                             d.vrs, d.vst, d.vtr,
                             d.ir, d.is, d.it, d.in,
-                            d.p, d.q, d.s, d.pf, d.freq,
+                            d.p, d.q, d.s, d.pf, d.freq, d.energy,
                             d.temp_trafo, d.temp_fuse, d.latency_ms
                         ];
                     } else {
                         r.values = [
-                            d.hourLabel, '-', '-', '-',
+                            d.periodLabel || d.hourLabel, '-', '-', '-',
                             '-', '-', '-',
                             '-', '-', '-', '-',
-                            '-', '-', '-', '-', '-',
+                            '-', '-', '-', '-', '-', '-',
                             '-', '-', '-'
                         ];
                     }
@@ -2601,19 +2694,19 @@ async function executeDownloadExcel() {
                     }
                 });
 
-                // Baris 63: Ringkasan Rata-Rata Parameter Termasuk Rata-rata Latensi Pengiriman
-                const avgRow = sheet.getRow(63);
+                // Baris Ringkasan Rata-Rata Harian (dinamis tepat di bawah 48 baris data)
+                const avgRow = sheet.getRow(39 + data24h.length);
                 const recordedRows = data24h.filter(d => d.hasData);
                 const count = recordedRows.length;
                 const calcAvg = key => count > 0 ? Number((recordedRows.reduce((acc, cur) => acc + (cur[key] || 0), 0) / count).toFixed(2)) : '-';
 
                 avgRow.values = [
-                    count === 24 ? 'RATA-RATA' : `RATA-RATA (00:00-${String(Math.max(0, count - 1)).padStart(2, '0')}:00)`,
+                    `RATA-RATA (${count}/48 slot)`,
                     calcAvg('vrn'), calcAvg('vsn'), calcAvg('vtn'),
                     calcAvg('vrs'), calcAvg('vst'), calcAvg('vtr'),
                     calcAvg('ir'), calcAvg('is'), calcAvg('it'), calcAvg('in'),
                     calcAvg('p'), calcAvg('q'), calcAvg('s'),
-                    calcAvg('pf'), calcAvg('freq'),
+                    calcAvg('pf'), calcAvg('freq'), calcAvg('energy'),
                     calcAvg('temp_trafo'), calcAvg('temp_fuse'),
                     calcAvg('latency_ms')
                 ];
@@ -2631,8 +2724,8 @@ async function executeDownloadExcel() {
                     };
                 }
 
-                // Set column widths (19 kolom)
-                const colWidths = [14, 11, 11, 11, 11, 11, 11, 10, 10, 10, 12, 11, 12, 11, 10, 11, 14, 14, 14];
+                // Set column widths (20 kolom)
+                const colWidths = [16, 11, 11, 11, 11, 11, 11, 10, 10, 10, 12, 11, 12, 11, 10, 11, 13, 14, 14, 14];
                 colWidths.forEach((w, idx) => {
                     sheet.getColumn(idx + 1).width = w;
                 });
@@ -2694,19 +2787,19 @@ async function exportFallbackSpreadsheet(feeders, dateStr, canvas) {
                 </tr>
             </table>
             <br/>
-            <h4 style="background: #e2e8f0; padding: 6px; margin-bottom: 0;">TABEL DATA LOG PARAMETER KELISTRIKAN LENGKAP 24 JAM</h4>
+            <h4 style="background: #e2e8f0; padding: 6px; margin-bottom: 0;">TABEL DATA LOG RATA-RATA 30 MENIT PARAMETER KELISTRIKAN LENGKAP (MODE PQM)</h4>
             <table border="1" style="border-collapse: collapse; font-family: Arial; font-size: 11px; width: 100%;">
                 <tr style="background-color: #0284c7; color: #ffffff; font-weight: bold; text-align: center;">
-                    <th>Jam</th><th>V R-N (V)</th><th>V S-N (V)</th><th>V T-N (V)</th>
+                    <th>Periode (30m)</th><th>V R-N (V)</th><th>V S-N (V)</th><th>V T-N (V)</th>
                     <th>V R-S (V)</th><th>V S-T (V)</th><th>V T-R (V)</th>
                     <th>I R (A)</th><th>I S (A)</th><th>I T (A)</th><th>I Netral (A)</th>
-                    <th>P (kW)</th><th>Q (kVAR)</th><th>S (kVA)</th><th>Cos φ</th><th>Freq (Hz)</th>
+                    <th>P (kW)</th><th>Q (kVAR)</th><th>S (kVA)</th><th>Cos φ</th><th>Freq (Hz)</th><th>Energi (kWh)</th>
                     <th>Suhu Trafo (°C)</th><th>Suhu Fuse (°C)</th><th>Latency (ms)</th>
                 </tr>`;
 
         data24h.forEach(d => {
             html += `<tr>
-                <td align="center">${d.hourLabel}</td>
+                <td align="center">${d.periodLabel || d.hourLabel}</td>
                 <td align="${d.hasData ? 'right' : 'center'}">${d.hasData ? d.vrn : '-'}</td>
                 <td align="${d.hasData ? 'right' : 'center'}">${d.hasData ? d.vsn : '-'}</td>
                 <td align="${d.hasData ? 'right' : 'center'}">${d.hasData ? d.vtn : '-'}</td>
@@ -2722,6 +2815,7 @@ async function exportFallbackSpreadsheet(feeders, dateStr, canvas) {
                 <td align="${d.hasData ? 'right' : 'center'}">${d.hasData ? d.s : '-'}</td>
                 <td align="center">${d.hasData ? d.pf : '-'}</td>
                 <td align="center">${d.hasData ? d.freq : '-'}</td>
+                <td align="${d.hasData ? 'right' : 'center'}">${d.hasData ? d.energy : '-'}</td>
                 <td align="${d.hasData ? 'right' : 'center'}">${d.hasData ? d.temp_trafo : '-'}</td>
                 <td align="${d.hasData ? 'right' : 'center'}">${d.hasData ? d.temp_fuse : '-'}</td>
                 <td align="${d.hasData ? 'right' : 'center'}">${d.hasData ? d.latency_ms : '-'}</td>
@@ -2734,7 +2828,7 @@ async function exportFallbackSpreadsheet(feeders, dateStr, canvas) {
         const calcAvg = key => count > 0 ? Number((recordedRows.reduce((acc, cur) => acc + (cur[key] || 0), 0) / count).toFixed(2)) : '-';
 
         html += `<tr style="background-color: #f1f5f9; font-weight: bold;">
-            <td align="center">RATA-RATA</td>
+            <td align="center">RATA-RATA (${count}/48)</td>
             <td align="right">${calcAvg('vrn')}</td>
             <td align="right">${calcAvg('vsn')}</td>
             <td align="right">${calcAvg('vtn')}</td>
@@ -2750,6 +2844,7 @@ async function exportFallbackSpreadsheet(feeders, dateStr, canvas) {
             <td align="right">${calcAvg('s')}</td>
             <td align="center">${calcAvg('pf')}</td>
             <td align="center">${calcAvg('freq')}</td>
+            <td align="right">${calcAvg('energy')}</td>
             <td align="right">${calcAvg('temp_trafo')}</td>
             <td align="right">${calcAvg('temp_fuse')}</td>
             <td align="right">${calcAvg('latency_ms')}</td>
@@ -3217,6 +3312,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (typeof RealtimeSubstationLogger !== 'undefined') {
         RealtimeSubstationLogger.init();
+        RealtimeSubstationLogger.syncCloudSnapshots();
     }
 
     if (typeof BATTERY_SOC_ENGINE !== 'undefined') {
