@@ -195,6 +195,18 @@
                         </div>
                     </div>
 
+                    <!-- Status PLN AC & Sistem Gardu DK-186 -->
+                    <div class="kpi-card">
+                        <div class="kpi-icon-box" id="kpi-pln-icon-box" style="background: rgba(16, 185, 129, 0.12); color: #10b981;">
+                            <i class="fa-solid fa-tower-broadcast" id="kpi-pln-icon"></i>
+                        </div>
+                        <div class="kpi-details">
+                            <p>Status PLN &amp; Sistem</p>
+                            <h3 id="kpi-pln-status" style="color: #10b981;">PLN ON</h3>
+                            <span id="kpi-system-status" class="val-ok">Sistem: NORMAL</span>
+                        </div>
+                    </div>
+
 
                 </div>
 
@@ -924,32 +936,45 @@
 
                     <!-- TAB 2: Log Timestamp Tiap Detik -->
                     <div id="exportTabContentTimestamp" style="display: none;">
-                        <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 1.1rem; line-height: 1.4;">
-                            Format Excel khusus untuk monitoring dan analisis <strong>Latensi &amp; Waktu Transmisi Data</strong> (kolom <code>Timestamp</code>, <code>V1</code>, <code>A1</code>, <code>V2</code>, <code>A2</code>, <code>V3</code>, <code>A3</code>, <code>V4</code>, <code>A4</code>, <code>V5</code>, <code>A5</code>, <code>V6</code>, <code>A6</code>, <code>Temp1</code>, <code>Temp2</code>, <code>Delay (s)</code>, <code>Latency (ms)</code>). Data tercatat tiap detik sehingga terlihat jelas interval transmisi data dan latensi jaringan.
+                        <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 1rem; line-height: 1.5;">
+                            Format Excel khusus untuk analisis <strong>Latensi &amp; Waktu Transmisi Data</strong> secara real-time (<code>Timestamp</code>, <code>V1-V6</code>, <code>A1-A6</code>, <code>Temp1-Temp2</code>, <code>Delay (s)</code>, dan <code>Latency (ms)</code>).
                         </p>
 
-                        <div class="form-group">
-                            <label><i class="fa-regular fa-calendar"></i> Tanggal Pengujian</label>
-                            <input type="date" class="form-control" id="expTimestampDate">
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.85rem; margin-bottom: 0.9rem;">
+                            <div class="form-group" style="margin-bottom: 0;">
+                                <label><i class="fa-regular fa-calendar"></i> Tanggal Pengujian</label>
+                                <input type="date" class="form-control" id="expTimestampDate">
+                            </div>
+
+                            <div class="form-group" style="margin-bottom: 0;">
+                                <label><i class="fa-solid fa-list-ol"></i> Maksimal Sampel Real-Time</label>
+                                <select class="form-control" id="expTimestampCount">
+                                    <option value="120">Maks. 120 Paket Terbaru</option>
+                                    <option value="200" selected>Maks. 200 Paket Terbaru</option>
+                                    <option value="300">Maks. 300 Paket Terbaru</option>
+                                    <option value="600">Maks. 600 Paket Terbaru</option>
+                                    <option value="1000">Semua Paket Terekam (Maks. 1000)</option>
+                                </select>
+                            </div>
                         </div>
 
-                        <div class="form-group">
-                            <label><i class="fa-solid fa-list-ol"></i> Jumlah Sampel Data Detik</label>
-                            <select class="form-control" id="expTimestampCount">
-                                <option value="120">120 Data (~2 Menit)</option>
-                                <option value="200" selected>200 Data (~3.5 Menit)</option>
-                                <option value="300">300 Data (~5 Menit)</option>
-                                <option value="600">600 Data (~10 Menit)</option>
-                            </select>
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.28); border-radius: 10px; padding: 0.7rem 0.95rem; margin-bottom: 0.85rem;">
+                            <div style="display: flex; align-items: center; gap: 0.55rem; font-size: 0.8rem; color: var(--text-normal); font-weight: 600;">
+                                <i class="fa-solid fa-circle-dot" style="color: #10b981; font-size: 0.75rem;"></i>
+                                <span>Data Real-Time Terekam (Sesi Ini)</span>
+                            </div>
+                            <span style="display: inline-flex; align-items: center; gap: 0.3rem; background: rgba(16, 185, 129, 0.16); color: #059669; font-weight: 700; font-size: 0.8rem; padding: 0.22rem 0.65rem; border-radius: 999px; white-space: nowrap;">
+                                <span id="realtimePacketCountBadge">0</span> Paket
+                            </span>
                         </div>
 
-                        <div style="background: rgba(2, 132, 199, 0.08); border: 1px solid rgba(2, 132, 199, 0.25); border-radius: 8px; padding: 0.85rem; margin-top: 0.5rem;">
-                            <div style="display: flex; align-items: center; gap: 0.5rem; color: #0284c7; font-weight: 700; font-size: 0.85rem; margin-bottom: 0.4rem;">
+                        <div style="background: rgba(2, 132, 199, 0.07); border: 1px solid rgba(2, 132, 199, 0.22); border-radius: 10px; padding: 0.85rem 0.95rem;">
+                            <div style="display: flex; align-items: center; gap: 0.5rem; color: #0284c7; font-weight: 700; font-size: 0.82rem; margin-bottom: 0.45rem;">
                                 <i class="fa-solid fa-table-columns"></i> Disertai 2 Sheet Lengkap:
                             </div>
-                            <ul style="margin: 0; padding-left: 1.2rem; font-size: 0.78rem; color: var(--text-normal); line-height: 1.5;">
-                                <li><strong>Sheet 1 (Log Uji):</strong> Kolom <code>Timestam</code>, <code>V1-V6</code>, <code>A1-A6</code>, <code>Temp1-Temp2</code>, selisih <code>Delay (s)</code>, serta <code>Latency (ms)</code>.</li>
-                                <li><strong>Sheet 2 (9 Data Monitoring 2 Feeder):</strong> Seluruh 9 parameter 2 feeder (Tegangan fasa-netral, fasa-fasa, arus R-S-T-N, daya P-Q-S, Cos φ, frekuensi, suhu, dan latensi).</li>
+                            <ul style="margin: 0; padding-left: 1.15rem; font-size: 0.77rem; color: var(--text-normal); line-height: 1.55;">
+                                <li><strong>Sheet 1 (Log Uji):</strong> <code>Timestamp</code>, <code>V1-V6</code>, <code>A1-A6</code>, <code>Temp1-Temp2</code>, <code>Delay (s)</code>, dan <code>Latency (ms)</code>.</li>
+                                <li><strong>Sheet 2 (9 Data Monitoring 2 Feeder):</strong> 9 parameter lengkap 2 feeder (Tegangan L-N/L-L, arus R-S-T-N, daya P-Q-S, Cos φ, frekuensi, suhu, dan latensi).</li>
                             </ul>
                         </div>
                     </div>

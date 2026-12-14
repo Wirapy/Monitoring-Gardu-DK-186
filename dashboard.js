@@ -508,11 +508,6 @@ function renderTelemetryUI() {
 
     // Update Parameter Sumber (Hybrid Energy Monitor)
     renderSourceTelemetry();
-
-    // Catat paket telemetri realtime & snapshot instan per jam (:00) untuk sinkronisasi akurat dengan PQM
-    if (typeof RealtimeSubstationLogger !== 'undefined') {
-        RealtimeSubstationLogger.logIncomingTelemetry();
-    }
 }
 
 function setText(elementId, value) {
@@ -1576,6 +1571,15 @@ function parseAndApplyFirebaseTelemetry(payload) {
     }
 
     renderTelemetryUI();
+
+    // Catat HANYA paket telemetri asli dari ESP32-S3 Gardu DK-186 (murni real-time, bukan nilai default/hybrid)
+    const hasGarduTelemetry = Boolean(
+        payload.feeder_1 || payload.feeder_2 || payload.f1 || payload.f2 ||
+        payload.uptime_ms !== undefined || payload.vrn_v !== undefined
+    );
+    if (hasGarduTelemetry && typeof RealtimeSubstationLogger !== 'undefined') {
+        RealtimeSubstationLogger.logIncomingTelemetry(payload);
+    }
 }
 
 /**
@@ -1875,6 +1879,9 @@ function switchExportModalTab(tab) {
         if (contentTs) contentTs.style.display = 'block';
         if (btn24h) btn24h.style.display = 'none';
         if (btnTs) btnTs.style.display = 'inline-flex';
+        if (typeof RealtimeSubstationLogger !== 'undefined') {
+            RealtimeSubstationLogger.updatePacketCounterUI();
+        }
     } else {
         if (tabBtn24h) tabBtn24h.classList.add('active');
         if (tabBtnTs) tabBtnTs.classList.remove('active');
@@ -1896,6 +1903,7 @@ const RealtimeSubstationLogger = {
     MAX_RECENT_PACKETS: 1000,
     recentPackets: [],
     lastPacketTime: 0,
+    lastLoggedUptimeMs: -1,
     localAcc: null, // Akumulator rata-rata 30 menit berjalan di browser
 
     init() {
@@ -1910,11 +1918,19 @@ const RealtimeSubstationLogger = {
         } catch (e) {
             this.recentPackets = [];
         }
+        this.updatePacketCounterUI();
+    },
+
+    updatePacketCounterUI() {
+        const el = document.getElementById('realtimePacketCountBadge');
+        if (el) {
+            el.textContent = String(this.recentPackets.length);
+        }
     },
 
     saveRecentPackets() {
         try {
-            sessionStorage.setItem('gardu_dk186_recent_packets', JSON.stringify(this.recentPackets.slice(-300)));
+            sessionStorage.setItem('gardu_dk186_recent_packets', JSON.stringify(this.recentPackets.slice(-this.MAX_RECENT_PACKETS)));
         } catch (e) {}
     },
 
@@ -1928,11 +1944,16 @@ const RealtimeSubstationLogger = {
         return `${String(hour).padStart(2, '0')}:${min}`;
     },
 
-    getPeriodLabel(slotIndex) {
-        const start = this.getSlotLabel(slotIndex);
+    // Timestamp akhir interval sesuai format PQM Kyoritsu KEW 6315
+    // Contoh: slot 0 (00:00-00:30) -> "00:30", slot 36 (18:00-18:30) -> "18:30", slot 47 -> "24:00"
+    getPqmTimeLabel(slotIndex) {
         const endHour = (slotIndex % 2 === 1) ? (Math.floor(slotIndex / 2) + 1) : Math.floor(slotIndex / 2);
         const endMin = (slotIndex % 2 === 1) ? '00' : '30';
-        return `${start}-${String(endHour).padStart(2, '0')}:${endMin}`;
+        return `${String(endHour).padStart(2, '0')}:${endMin}`;
+    },
+
+    getPeriodLabel(slotIndex) {
+        return `${this.getSlotLabel(slotIndex)}-${this.getPqmTimeLabel(slotIndex)}`;
     },
 
     get30MinSnapshots(dateStr) {
@@ -2041,10 +2062,21 @@ const RealtimeSubstationLogger = {
     },
 
     /**
-     * Dipanggil setiap kali ada paket data telemetri real-time masuk dari ESP32.
-     * Menjumlahkan sampel ke akumulator lokal 30 menit untuk menghitung rata-rata berjalan.
+     * Dipanggil setiap kali ada paket data telemetri real-time asli masuk dari ESP32-S3.
+     * Menjumlahkan sampel ke akumulator lokal 30 menit dan merekam buffer timestamp murni real-time.
      */
-    logIncomingTelemetry() {
+    logIncomingTelemetry(rawPayload) {
+        // Cegah duplikasi paket identik jika HTTP polling fallback membaca data lama sebelum ESP32 kirim paket baru
+        if (rawPayload && rawPayload.uptime_ms !== undefined && rawPayload.uptime_ms !== null) {
+            const incomingUptime = Number(rawPayload.uptime_ms);
+            if (!isNaN(incomingUptime) && incomingUptime > 0) {
+                if (incomingUptime === this.lastLoggedUptimeMs) {
+                    return;
+                }
+                this.lastLoggedUptimeMs = incomingUptime;
+            }
+        }
+
         const now = new Date();
         const yyyy = now.getFullYear();
         const mm = String(now.getMonth() + 1).padStart(2, '0');
@@ -2063,8 +2095,8 @@ const RealtimeSubstationLogger = {
         const tempFuse = (tempState.fuse !== undefined && !isNaN(tempState.fuse)) ? Number(tempState.fuse) : (f1.temp_fuse || 54.2);
         const latencyMs = Number(SubstationState.data.latency_ms || 45.0);
 
-        // 1. Akumulator Rata-Rata 30 Menit Lokal (Browser)
-        const fields = ['vrn', 'vsn', 'vtn', 'vrs', 'vst', 'vtr', 'ir', 'is', 'it', 'in', 'p', 'q', 's', 'pf', 'freq', 'energy'];
+        // 1. Akumulator Rata-Rata 30 Menit Lokal (Browser - selaras PQM Kyoritsu KEW 6315)
+        const fields = ['vrn', 'vsn', 'vtn', 'vrs', 'vst', 'vtr', 'ir', 'is', 'it', 'in', 'p', 'q', 's', 'pf', 'freq'];
         const makeEmptySums = () => {
             const o = {};
             fields.forEach(k => { o[k] = 0; });
@@ -2075,23 +2107,26 @@ const RealtimeSubstationLogger = {
             const avgTrafo = Number((acc.temp_trafo / n).toFixed(1));
             const avgFuse = Number((acc.temp_fuse / n).toFixed(1));
             const avgLat = Number((acc.latency_ms / n).toFixed(1));
-            const calcF = (sums) => ({
-                vrn: Number((sums.vrn / n).toFixed(2)), vsn: Number((sums.vsn / n).toFixed(2)), vtn: Number((sums.vtn / n).toFixed(2)),
-                vrs: Number((sums.vrs / n).toFixed(2)), vst: Number((sums.vst / n).toFixed(2)), vtr: Number((sums.vtr / n).toFixed(2)),
+            const calcF = (sums, lastEnergy) => ({
+                vrn: Number((sums.vrn / n).toFixed(1)), vsn: Number((sums.vsn / n).toFixed(1)), vtn: Number((sums.vtn / n).toFixed(1)),
+                vrs: Number((sums.vrs / n).toFixed(1)), vst: Number((sums.vst / n).toFixed(1)), vtr: Number((sums.vtr / n).toFixed(1)),
                 ir: Number((sums.ir / n).toFixed(2)), is: Number((sums.is / n).toFixed(2)), it: Number((sums.it / n).toFixed(2)), in: Number((sums.in / n).toFixed(2)),
                 p: Number((sums.p / n).toFixed(2)), q: Number((sums.q / n).toFixed(2)), s: Number((sums.s / n).toFixed(2)),
-                pf: Number((sums.pf / n).toFixed(2)), freq: Number((sums.freq / n).toFixed(2)), energy: Number((sums.energy / n).toFixed(2)),
+                pf: Number((sums.pf / n).toFixed(3)), freq: Number((sums.freq / n).toFixed(2)),
+                // Energi kumulatif akhir periode (selaras WP+ pada PQM Kyoritsu KEW 6315)
+                energy: Number((lastEnergy || 0).toFixed(2)),
                 temp_trafo: avgTrafo, temp_fuse: avgFuse, latency_ms: avgLat
             });
             return {
                 slot: acc.slot,
+                pqmTime: this.getPqmTimeLabel(acc.slot),
                 periodLabel: this.getPeriodLabel(acc.slot),
                 capturedAt: `${String(currentHour).padStart(2, '0')}:${String(currentMinute).padStart(2, '0')}:${String(currentSecond).padStart(2, '0')}`,
                 sampleCount: n,
                 locked: isLocked,
                 source: 'browser_avg30',
-                f1: calcF(acc.f1),
-                f2: calcF(acc.f2)
+                f1: calcF(acc.f1, acc.f1LastEnergy),
+                f2: calcF(acc.f2, acc.f2LastEnergy)
             };
         };
 
@@ -2112,6 +2147,8 @@ const RealtimeSubstationLogger = {
                 count: 0,
                 f1: makeEmptySums(),
                 f2: makeEmptySums(),
+                f1LastEnergy: 0,
+                f2LastEnergy: 0,
                 temp_trafo: 0,
                 temp_fuse: 0,
                 latency_ms: 0
@@ -2137,12 +2174,13 @@ const RealtimeSubstationLogger = {
             target.s += Number(src.s || 0);
             target.pf += Number(src.pf || 0);
             target.freq += Number(src.freq || 50);
-            target.energy += Number(src.energy || 0);
         };
 
         this.localAcc.count += 1;
         addFeeder(this.localAcc.f1, f1);
         addFeeder(this.localAcc.f2, f2);
+        this.localAcc.f1LastEnergy = Number(f1.energy || 0);
+        this.localAcc.f2LastEnergy = Number(f2.energy || 0);
         this.localAcc.temp_trafo += tempTrafo;
         this.localAcc.temp_fuse += tempFuse;
         this.localAcc.latency_ms += latencyMs;
@@ -2155,15 +2193,15 @@ const RealtimeSubstationLogger = {
             }
         }
 
-        // 2. Buffer Paket Realtime Tiap Detik
+        // 2. Buffer Paket Realtime Asli Tiap Pengiriman ESP32-S3 (100% Tanpa Dummy)
         const nowMs = now.getTime();
-        let delaySec = 1;
+        let delaySec = 0;
         if (this.lastPacketTime > 0) {
-            delaySec = Math.max(1, Math.round((nowMs - this.lastPacketTime) / 1000));
+            delaySec = Number(((nowMs - this.lastPacketTime) / 1000).toFixed(2));
         }
         this.lastPacketTime = nowMs;
 
-        const timeStr = `${currentHour}:${String(currentMinute).padStart(2, '0')}:${String(currentSecond).padStart(2, '0')}`;
+        const timeStr = `${String(currentHour).padStart(2, '0')}:${String(currentMinute).padStart(2, '0')}:${String(currentSecond).padStart(2, '0')}`;
 
         // 9 parameter F1 turunan
         const vrs1 = f1.vrs || (f1.vrn * 1.732);
@@ -2215,9 +2253,8 @@ const RealtimeSubstationLogger = {
             this.recentPackets.shift();
         }
 
-        if (this.recentPackets.length % 10 === 0) {
-            this.saveRecentPackets();
-        }
+        this.saveRecentPackets();
+        this.updatePacketCounterUI();
     }
 };
 
@@ -2282,10 +2319,11 @@ function generate24HourData(dateStr, feederId) {
     const liveTempFuse = (tempState.fuse !== undefined && !isNaN(tempState.fuse)) ? Number(tempState.fuse) : (liveFeeder.temp_fuse || 54.2);
     const liveLatency = Number(SubstationState.data.latency_ms || 45.0);
 
-    const makeEmptyRow = (slotIndex, hourLabel, periodLabel) => ({
+    const makeEmptyRow = (slotIndex, pqmTime, periodLabel) => ({
         slot: slotIndex,
-        hour: hourLabel,
-        hourLabel: hourLabel,
+        hour: pqmTime,
+        hourLabel: pqmTime,
+        pqmTime: pqmTime,
         periodLabel: periodLabel,
         hasData: false,
         vrn: null, vsn: null, vtn: null,
@@ -2299,15 +2337,16 @@ function generate24HourData(dateStr, feederId) {
 
     for (let slot = 0; slot < 48; slot++) {
         const h = Math.floor(slot / 2);
-        const mStr = (slot % 2 === 1) ? '30' : '00';
-        const hourLabel = `${String(h).padStart(2, '0')}:${mStr}`;
+        const startLabel = `${String(h).padStart(2, '0')}:${(slot % 2 === 1) ? '30' : '00'}`;
         const endH = (slot % 2 === 1) ? (h + 1) : h;
         const endM = (slot % 2 === 1) ? '00' : '30';
-        const periodLabel = `${hourLabel}-${String(endH).padStart(2, '0')}:${endM}`;
+        // Waktu akhir interval selaras dengan stempel waktu PQM Kyoritsu KEW 6315 (00:30 s.d 24:00)
+        const pqmTime = `${String(endH).padStart(2, '0')}:${endM}`;
+        const periodLabel = `${startLabel}-${pqmTime}`;
 
         const isFutureSlot = isFutureDate || (isToday && slot > currentSlot);
         if (isFutureSlot) {
-            rows.push(makeEmptyRow(slot, hourLabel, periodLabel));
+            rows.push(makeEmptyRow(slot, pqmTime, periodLabel));
             continue;
         }
 
@@ -2318,8 +2357,9 @@ function generate24HourData(dateStr, feederId) {
         if (snap) {
             rows.push({
                 slot: slot,
-                hour: hourLabel,
-                hourLabel: hourLabel,
+                hour: pqmTime,
+                hourLabel: pqmTime,
+                pqmTime: pqmTime,
                 periodLabel: periodLabel,
                 hasData: true,
                 vrn: snap.vrn, vsn: snap.vsn, vtn: snap.vtn,
@@ -2337,17 +2377,18 @@ function generate24HourData(dateStr, feederId) {
 
         // KASUS 2: Slot 30 menit yang sedang berjalan saat ini (hari ini) jika akumulator belum sempat tersimpan
         if (isToday && slot === currentSlot) {
-            const vrn = Number((liveFeeder.vrn || 0).toFixed(2));
-            const vsn = Number((liveFeeder.vsn || 0).toFixed(2));
-            const vtn = Number((liveFeeder.vtn || 0).toFixed(2));
-            const vrs = Number((liveFeeder.vrs || vrn * 1.732).toFixed(2));
-            const vst = Number((liveFeeder.vst || vsn * 1.732).toFixed(2));
-            const vtr = Number((liveFeeder.vtr || vtn * 1.732).toFixed(2));
+            const vrn = Number((liveFeeder.vrn || 0).toFixed(1));
+            const vsn = Number((liveFeeder.vsn || 0).toFixed(1));
+            const vtn = Number((liveFeeder.vtn || 0).toFixed(1));
+            const vrs = Number((liveFeeder.vrs || vrn * 1.732).toFixed(1));
+            const vst = Number((liveFeeder.vst || vsn * 1.732).toFixed(1));
+            const vtr = Number((liveFeeder.vtr || vtn * 1.732).toFixed(1));
 
             rows.push({
                 slot: slot,
-                hour: hourLabel,
-                hourLabel: hourLabel,
+                hour: pqmTime,
+                hourLabel: pqmTime,
+                pqmTime: pqmTime,
                 periodLabel: periodLabel,
                 hasData: true,
                 vrn, vsn, vtn, vrs, vst, vtr,
@@ -2358,7 +2399,7 @@ function generate24HourData(dateStr, feederId) {
                 p: Number((liveFeeder.p || 0).toFixed(2)),
                 q: Number((liveFeeder.q || 0).toFixed(2)),
                 s: Number((liveFeeder.s || 0).toFixed(2)),
-                pf: Number((liveFeeder.pf || 0).toFixed(2)),
+                pf: Number((liveFeeder.pf || 0).toFixed(3)),
                 freq: Number((liveFeeder.freq || 50).toFixed(2)),
                 energy: Number((liveFeeder.energy || 0).toFixed(2)),
                 temp_trafo: Number(liveTempTrafo.toFixed(1)),
@@ -2369,7 +2410,7 @@ function generate24HourData(dateStr, feederId) {
         }
 
         // KASUS 3: Slot lampau yang belum terekam (sebelum Apps Script aktif) -> tampilkan '-' (tanpa data palsu)
-        rows.push(makeEmptyRow(slot, hourLabel, periodLabel));
+        rows.push(makeEmptyRow(slot, pqmTime, periodLabel));
     }
 
     return rows;
@@ -2620,7 +2661,7 @@ async function executeDownloadExcel() {
                 // Baris 37: Judul Tabel Data Log Lengkap
                 sheet.mergeCells('A37:T37');
                 const titleTable = sheet.getCell('A37');
-                titleTable.value = 'TABEL DATA LOG RATA-RATA 30 MENIT PARAMETER KELISTRIKAN LENGKAP (00:00 s.d 23:30)';
+                titleTable.value = 'TABEL DATA LOG RATA-RATA 30 MENIT (MODE PQM KYORITSU KEW 6315: 00:30 s.d 24:00)';
                 titleTable.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FF1E293B' } };
                 titleTable.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
                 titleTable.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
@@ -2628,7 +2669,7 @@ async function executeDownloadExcel() {
 
                 // Baris 38: Header Kolom Tabel (20 Kolom termasuk Energi kWh & Latensi)
                 const headers = [
-                    'Periode (30m)', 'V R-N (V)', 'V S-N (V)', 'V T-N (V)',
+                    'Waktu PQM (30m)', 'V R-N (V)', 'V S-N (V)', 'V T-N (V)',
                     'V R-S (V)', 'V S-T (V)', 'V T-R (V)',
                     'I R (A)', 'I S (A)', 'I T (A)', 'I Netral (A)',
                     'P (kW)', 'Q (kVAR)', 'S (kVA)', 'Cos φ', 'Freq (Hz)', 'Energi (kWh)',
@@ -2651,13 +2692,14 @@ async function executeDownloadExcel() {
                     };
                 });
 
-                // Baris 39 s.d 86: Isi 48 Baris Data Rata-Rata 30 Menit (00:00-00:30 s.d 23:30-24:00)
+                // Baris 39 s.d 86: Isi 48 Baris Data Rata-Rata 30 Menit (Waktu PQM 00:30 s.d 24:00)
                 data24h.forEach((d, i) => {
                     const rowIdx = 39 + i;
                     const r = sheet.getRow(rowIdx);
+                    const timeColLabel = `${d.pqmTime} (${d.periodLabel})`;
                     if (d.hasData) {
                         r.values = [
-                            d.periodLabel || d.hourLabel, d.vrn, d.vsn, d.vtn,
+                            timeColLabel, d.vrn, d.vsn, d.vtn,
                             d.vrs, d.vst, d.vtr,
                             d.ir, d.is, d.it, d.in,
                             d.p, d.q, d.s, d.pf, d.freq, d.energy,
@@ -2665,7 +2707,7 @@ async function executeDownloadExcel() {
                         ];
                     } else {
                         r.values = [
-                            d.periodLabel || d.hourLabel, '-', '-', '-',
+                            timeColLabel, '-', '-', '-',
                             '-', '-', '-',
                             '-', '-', '-', '-',
                             '-', '-', '-', '-', '-', '-',
@@ -2698,17 +2740,18 @@ async function executeDownloadExcel() {
                 const avgRow = sheet.getRow(39 + data24h.length);
                 const recordedRows = data24h.filter(d => d.hasData);
                 const count = recordedRows.length;
-                const calcAvg = key => count > 0 ? Number((recordedRows.reduce((acc, cur) => acc + (cur[key] || 0), 0) / count).toFixed(2)) : '-';
+                const calcAvg = (key, dec = 2) => count > 0 ? Number((recordedRows.reduce((acc, cur) => acc + (cur[key] || 0), 0) / count).toFixed(dec)) : '-';
+                const lastEnergy = count > 0 ? recordedRows[count - 1].energy : '-';
 
                 avgRow.values = [
                     `RATA-RATA (${count}/48 slot)`,
-                    calcAvg('vrn'), calcAvg('vsn'), calcAvg('vtn'),
-                    calcAvg('vrs'), calcAvg('vst'), calcAvg('vtr'),
-                    calcAvg('ir'), calcAvg('is'), calcAvg('it'), calcAvg('in'),
-                    calcAvg('p'), calcAvg('q'), calcAvg('s'),
-                    calcAvg('pf'), calcAvg('freq'), calcAvg('energy'),
-                    calcAvg('temp_trafo'), calcAvg('temp_fuse'),
-                    calcAvg('latency_ms')
+                    calcAvg('vrn', 1), calcAvg('vsn', 1), calcAvg('vtn', 1),
+                    calcAvg('vrs', 1), calcAvg('vst', 1), calcAvg('vtr', 1),
+                    calcAvg('ir', 2), calcAvg('is', 2), calcAvg('it', 2), calcAvg('in', 2),
+                    calcAvg('p', 2), calcAvg('q', 2), calcAvg('s', 2),
+                    calcAvg('pf', 3), calcAvg('freq', 2), lastEnergy,
+                    calcAvg('temp_trafo', 1), calcAvg('temp_fuse', 1),
+                    calcAvg('latency_ms', 1)
                 ];
                 avgRow.height = 22;
                 for (let c = 1; c <= headers.length; c++) {
@@ -2725,7 +2768,7 @@ async function executeDownloadExcel() {
                 }
 
                 // Set column widths (20 kolom)
-                const colWidths = [16, 11, 11, 11, 11, 11, 11, 10, 10, 10, 12, 11, 12, 11, 10, 11, 13, 14, 14, 14];
+                const colWidths = [20, 11, 11, 11, 11, 11, 11, 10, 10, 10, 12, 11, 12, 11, 10, 11, 13, 14, 14, 14];
                 colWidths.forEach((w, idx) => {
                     sheet.getColumn(idx + 1).width = w;
                 });
@@ -2787,10 +2830,10 @@ async function exportFallbackSpreadsheet(feeders, dateStr, canvas) {
                 </tr>
             </table>
             <br/>
-            <h4 style="background: #e2e8f0; padding: 6px; margin-bottom: 0;">TABEL DATA LOG RATA-RATA 30 MENIT PARAMETER KELISTRIKAN LENGKAP (MODE PQM)</h4>
+            <h4 style="background: #e2e8f0; padding: 6px; margin-bottom: 0;">TABEL DATA LOG RATA-RATA 30 MENIT (MODE PQM KYORITSU KEW 6315: 00:30 s.d 24:00)</h4>
             <table border="1" style="border-collapse: collapse; font-family: Arial; font-size: 11px; width: 100%;">
                 <tr style="background-color: #0284c7; color: #ffffff; font-weight: bold; text-align: center;">
-                    <th>Periode (30m)</th><th>V R-N (V)</th><th>V S-N (V)</th><th>V T-N (V)</th>
+                    <th>Waktu PQM (30m)</th><th>V R-N (V)</th><th>V S-N (V)</th><th>V T-N (V)</th>
                     <th>V R-S (V)</th><th>V S-T (V)</th><th>V T-R (V)</th>
                     <th>I R (A)</th><th>I S (A)</th><th>I T (A)</th><th>I Netral (A)</th>
                     <th>P (kW)</th><th>Q (kVAR)</th><th>S (kVA)</th><th>Cos φ</th><th>Freq (Hz)</th><th>Energi (kWh)</th>
@@ -2799,7 +2842,7 @@ async function exportFallbackSpreadsheet(feeders, dateStr, canvas) {
 
         data24h.forEach(d => {
             html += `<tr>
-                <td align="center">${d.periodLabel || d.hourLabel}</td>
+                <td align="center">${d.pqmTime} (${d.periodLabel})</td>
                 <td align="${d.hasData ? 'right' : 'center'}">${d.hasData ? d.vrn : '-'}</td>
                 <td align="${d.hasData ? 'right' : 'center'}">${d.hasData ? d.vsn : '-'}</td>
                 <td align="${d.hasData ? 'right' : 'center'}">${d.hasData ? d.vtn : '-'}</td>
@@ -2825,29 +2868,30 @@ async function exportFallbackSpreadsheet(feeders, dateStr, canvas) {
         // Baris Rata-Rata Parameter Termasuk Latensi Pengiriman Data
         const recordedRows = data24h.filter(d => d.hasData);
         const count = recordedRows.length;
-        const calcAvg = key => count > 0 ? Number((recordedRows.reduce((acc, cur) => acc + (cur[key] || 0), 0) / count).toFixed(2)) : '-';
+        const calcAvg = (key, dec = 2) => count > 0 ? Number((recordedRows.reduce((acc, cur) => acc + (cur[key] || 0), 0) / count).toFixed(dec)) : '-';
+        const lastEnergy = count > 0 ? recordedRows[count - 1].energy : '-';
 
         html += `<tr style="background-color: #f1f5f9; font-weight: bold;">
             <td align="center">RATA-RATA (${count}/48)</td>
-            <td align="right">${calcAvg('vrn')}</td>
-            <td align="right">${calcAvg('vsn')}</td>
-            <td align="right">${calcAvg('vtn')}</td>
-            <td align="right">${calcAvg('vrs')}</td>
-            <td align="right">${calcAvg('vst')}</td>
-            <td align="right">${calcAvg('vtr')}</td>
-            <td align="right">${calcAvg('ir')}</td>
-            <td align="right">${calcAvg('is')}</td>
-            <td align="right">${calcAvg('it')}</td>
-            <td align="right">${calcAvg('in')}</td>
-            <td align="right">${calcAvg('p')}</td>
-            <td align="right">${calcAvg('q')}</td>
-            <td align="right">${calcAvg('s')}</td>
-            <td align="center">${calcAvg('pf')}</td>
-            <td align="center">${calcAvg('freq')}</td>
-            <td align="right">${calcAvg('energy')}</td>
-            <td align="right">${calcAvg('temp_trafo')}</td>
-            <td align="right">${calcAvg('temp_fuse')}</td>
-            <td align="right">${calcAvg('latency_ms')}</td>
+            <td align="right">${calcAvg('vrn', 1)}</td>
+            <td align="right">${calcAvg('vsn', 1)}</td>
+            <td align="right">${calcAvg('vtn', 1)}</td>
+            <td align="right">${calcAvg('vrs', 1)}</td>
+            <td align="right">${calcAvg('vst', 1)}</td>
+            <td align="right">${calcAvg('vtr', 1)}</td>
+            <td align="right">${calcAvg('ir', 2)}</td>
+            <td align="right">${calcAvg('is', 2)}</td>
+            <td align="right">${calcAvg('it', 2)}</td>
+            <td align="right">${calcAvg('in', 2)}</td>
+            <td align="right">${calcAvg('p', 2)}</td>
+            <td align="right">${calcAvg('q', 2)}</td>
+            <td align="right">${calcAvg('s', 2)}</td>
+            <td align="center">${calcAvg('pf', 3)}</td>
+            <td align="center">${calcAvg('freq', 2)}</td>
+            <td align="right">${lastEnergy}</td>
+            <td align="right">${calcAvg('temp_trafo', 1)}</td>
+            <td align="right">${calcAvg('temp_fuse', 1)}</td>
+            <td align="right">${calcAvg('latency_ms', 1)}</td>
         </tr>`;
 
         html += `</table></div>`;
@@ -2872,161 +2916,21 @@ async function exportFallbackSpreadsheet(feeders, dateStr, canvas) {
 // ==============================================================================
 
 function generateTimestampPerSecondData(sampleCount = 200, dateStr) {
-    const rows = [];
-    const recent = (typeof RealtimeSubstationLogger !== 'undefined' && RealtimeSubstationLogger.recentPackets) ? 
-        RealtimeSubstationLogger.recentPackets : [];
+    const recent = (typeof RealtimeSubstationLogger !== 'undefined' && Array.isArray(RealtimeSubstationLogger.recentPackets))
+        ? RealtimeSubstationLogger.recentPackets
+        : [];
 
-    // Jika kita sudah memiliki paket data nyata yang terekam dari stream ESP32
-    if (recent.length >= sampleCount) {
-        // Ambil sampleCount paket terakhir yang benar-benar diterima dari hardware
-        const sliced = recent.slice(-sampleCount);
-        return sliced.map((p, idx) => ({
-            ...p,
-            no: idx + 1
-        }));
+    // 100% MURNI DATA REAL-TIME ESP32-S3 (TANPA TAMBALAN DATA DUMMY / SINTETIS)
+    if (recent.length === 0) {
+        return [];
     }
 
-    // Jika jumlah paket riil yang terekam belum mencapai sampleCount
-    // (misalnya baru buka web langsung klik unduh 200 data):
-    // Gunakan semua paket riil yang ada, lalu isi kekurangannya dengan anchor persis
-    // pada nilai sensor live ESP32 saat ini (bukan nilai dummy statis 233.5)
-    const f1 = SubstationState.data.f1;
-    const f2 = SubstationState.data.f2;
-    const tempState = SubstationState.data.temperature || {};
-    const liveTempTrafo = (tempState.trafo !== undefined && !isNaN(tempState.trafo)) ? Number(tempState.trafo) : (f1.temp_trafo || 36.8);
-    const liveTempFuse = (tempState.fuse !== undefined && !isNaN(tempState.fuse)) ? Number(tempState.fuse) : (f1.temp_fuse || 54.2);
-    const liveLatency = Number(SubstationState.data.latency_ms || 45.0);
-
-    const baseV1 = f1.vrn || 234.0;
-    const baseA1 = f1.ir || 49.12;
-    const baseV2 = f1.vsn || 234.0;
-    const baseA2 = f1.is || 53.34;
-    const baseV3 = f1.vtn || 234.2;
-    const baseA3 = f1.it || 73.75;
-
-    const baseV4 = f2.vrn || 234.5;
-    const baseA4 = f2.ir || 34.50;
-    const baseV5 = f2.vsn || 235.0;
-    const baseA5 = f2.is || 10.41;
-    const baseV6 = f2.vtn || 234.0;
-    const baseA6 = f2.it || 10.09;
-
-    let seed = 42;
-    if (dateStr) {
-        for (let i = 0; i < dateStr.length; i++) seed += dateStr.charCodeAt(i);
-    }
-    const pseudoRand = () => {
-        seed = (seed * 9301 + 49297) % 233280;
-        return seed / 233280;
-    };
-
-    const neededExtra = sampleCount - recent.length;
-    let currentSec = 1;
-    let prevSec = 0;
-
-    for (let i = 0; i < neededExtra; i++) {
-        const hrs = Math.floor(currentSec / 3600);
-        const mins = Math.floor((currentSec % 3600) / 60);
-        const secs = currentSec % 60;
-        const timestampStr = `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-
-        const delaySeconds = (i === 0) ? 1 : (currentSec - prevSec);
-        prevSec = currentSec;
-
-        const latencyMs = Math.round(liveLatency + (pseudoRand() * 10 - 5) + (delaySeconds > 1 ? 20 : 0));
-
-        // Feeder 1 - Berfluktuasi tipis di sekitar pembacaan aktual sensor ESP32
-        const v1 = baseV1 + (pseudoRand() * 0.2 - 0.1);
-        const a1 = baseA1 + (pseudoRand() * 0.8 - 0.4);
-        const v2 = baseV2 + (pseudoRand() * 0.2 - 0.1);
-        const a2 = baseA2 + (pseudoRand() * 0.6 - 0.3);
-        const v3 = baseV3 + (pseudoRand() * 0.2 - 0.1);
-        const a3 = baseA3 + (pseudoRand() * 0.7 - 0.35);
-
-        // Feeder 2 - Berfluktuasi tipis di sekitar pembacaan aktual sensor ESP32
-        const v4 = baseV4 + (pseudoRand() * 0.2 - 0.1);
-        const a4 = baseA4 + (pseudoRand() * 0.6 - 0.3);
-        const v5 = baseV5 + (pseudoRand() * 0.2 - 0.1);
-        const a5 = baseA5 + (pseudoRand() * 0.5 - 0.25);
-        const v6 = baseV6 + (pseudoRand() * 0.2 - 0.1);
-        const a6 = baseA6 + (pseudoRand() * 0.5 - 0.25);
-
-        // Suhu Trafo & Fuse
-        const temp1 = liveTempTrafo + (pseudoRand() * 0.1 - 0.05);
-        const temp2 = liveTempFuse + (pseudoRand() * 0.1 - 0.05);
-
-        // 9 Parameter Turunan Feeder 1
-        const vrs1 = v1 * 1.732;
-        const vst1 = v2 * 1.732;
-        const vtr1 = v3 * 1.732;
-        const in1 = Math.abs(a1 - a3) * 0.5 + 1.2;
-        const iAvg1 = (a1 + a2 + a3) / 3;
-        const pf1 = f1.pf || 0.94;
-        const s1 = (Math.sqrt(3) * vrs1 * iAvg1) / 1000;
-        const p1 = s1 * pf1;
-        const q1 = Math.sqrt(Math.max(0, (s1 * s1) - (p1 * p1)));
-        const freq1 = (f1.freq || 50.00) + (pseudoRand() * 0.04 - 0.02);
-
-        // 9 Parameter Turunan Feeder 2
-        const vrs2 = v4 * 1.732;
-        const vst2 = v5 * 1.732;
-        const vtr2 = v6 * 1.732;
-        const in2 = Math.abs(a4 - a6) * 0.4 + 0.8;
-        const iAvg2 = (a4 + a5 + a6) / 3;
-        const pf2 = f2.pf || 0.93;
-        const s2 = (Math.sqrt(3) * vrs2 * iAvg2) / 1000;
-        const p2 = s2 * pf2;
-        const q2 = Math.sqrt(Math.max(0, (s2 * s2) - (p2 * p2)));
-        const freq2 = freq1;
-
-        rows.push({
-            no: i + 1,
-            timestamp: timestampStr,
-            delay_sec: delaySeconds,
-            latency_ms: latencyMs,
-            // Format Kolom Gambar:
-            v1: Number(v1.toFixed(1)),
-            a1: Number(a1.toFixed(2)),
-            v2: Number(v2.toFixed(1)),
-            a2: Number(a2.toFixed(2)),
-            v3: Number(v3.toFixed(1)),
-            a3: Number(a3.toFixed(2)),
-            v4: Number(v4.toFixed(1)),
-            a4: Number(a4.toFixed(2)),
-            v5: Number(v5.toFixed(1)),
-            a5: Number(a5.toFixed(2)),
-            v6: Number(v6.toFixed(1)),
-            a6: Number(a6.toFixed(2)),
-            temp1: Number(temp1.toFixed(2)),
-            temp2: Number(temp2.toFixed(2)),
-            // 9 Parameter Feeder 1:
-            vrn1: Number(v1.toFixed(1)), vsn1: Number(v2.toFixed(1)), vtn1: Number(v3.toFixed(1)),
-            vrs1: Number(vrs1.toFixed(1)), vst1: Number(vst1.toFixed(1)), vtr1: Number(vtr1.toFixed(1)),
-            ir1: Number(a1.toFixed(2)), is1: Number(a2.toFixed(2)), it1: Number(a3.toFixed(2)), in1: Number(in1.toFixed(2)),
-            p1: Number(p1.toFixed(2)), q1: Number(q1.toFixed(2)), s1: Number(s1.toFixed(2)),
-            pf1: Number(pf1.toFixed(2)), freq1: Number(freq1.toFixed(2)),
-            // 9 Parameter Feeder 2:
-            vrn2: Number(v4.toFixed(1)), vsn2: Number(v5.toFixed(1)), vtn2: Number(v6.toFixed(1)),
-            vrs2: Number(vrs2.toFixed(1)), vst2: Number(vst2.toFixed(1)), vtr2: Number(vtr2.toFixed(1)),
-            ir2: Number(a4.toFixed(2)), is2: Number(a5.toFixed(2)), it2: Number(a6.toFixed(2)), in2: Number(in2.toFixed(2)),
-            p2: Number(p2.toFixed(2)), q2: Number(q2.toFixed(2)), s2: Number(s2.toFixed(2)),
-            pf2: Number(pf2.toFixed(2)), freq2: Number(freq2.toFixed(2))
-        });
-
-        // Pola transmisi telemetri nyata: mayoritas 1 detik, sesekali 2 detik (pola delay persis foto: 1s, 2s, 1s, 1s, 2s...)
-        const step = (pseudoRand() < 0.35) ? 2 : 1;
-        currentSec += step;
-    }
-
-    // Gabungkan dengan data riil yang sudah ada
-    recent.forEach((p) => {
-        rows.push({
-            ...p,
-            no: rows.length + 1
-        });
-    });
-
-    return rows.slice(-sampleCount).map((r, idx) => ({ ...r, no: idx + 1 }));
+    const limit = (sampleCount > 0) ? sampleCount : recent.length;
+    const sliced = recent.slice(-limit);
+    return sliced.map((p, idx) => ({
+        ...p,
+        no: idx + 1
+    }));
 }
 
 async function executeDownloadTimestampExcel() {
@@ -3035,11 +2939,15 @@ async function executeDownloadTimestampExcel() {
     btn.disabled = true;
     btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Menyusun File Excel Log Detik...</span>';
 
-    const countChoice = parseInt(document.getElementById('expTimestampCount').value) || 200;
+    const countChoice = parseInt(document.getElementById('expTimestampCount').value, 10) || 200;
     const dateStr = document.getElementById('expTimestampDate').value || new Date().toISOString().split('T')[0];
 
     try {
         const dataSec = generateTimestampPerSecondData(countChoice, dateStr);
+        if (!dataSec || dataSec.length === 0) {
+            alert('Belum ada paket data real-time asli dari ESP32-S3 yang terekam pada sesi ini.\n\nPastikan ESP32-S3 sedang online mengirim ke Firebase, biarkan dashboard terbuka beberapa detik/menit untuk merekam paket asli, lalu klik unduh kembali.');
+            return;
+        }
 
         if (window.ExcelJS) {
             const workbook = new ExcelJS.Workbook();
@@ -3061,7 +2969,7 @@ async function executeDownloadTimestampExcel() {
 
             sheet1.mergeCells('A2:Q2');
             const h2 = sheet1.getCell('A2');
-            h2.value = `Tanggal Pengujian: ${dateStr}  |  Jumlah Sampel: ${countChoice} Paket Data Telemetri (Per Detik)`;
+            h2.value = `Tanggal Pengujian: ${dateStr}  |  Jumlah Sampel Real-Time: ${dataSec.length} Paket Data Telemetri ESP32-S3`;
             h2.font = { name: 'Arial', size: 9.5, italic: true, color: { argb: 'FF475569' } };
             h2.alignment = { horizontal: 'center', vertical: 'middle' };
             sheet1.getRow(2).height = 18;
@@ -3113,8 +3021,8 @@ async function executeDownloadTimestampExcel() {
                         bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
                         right: { style: 'thin', color: { argb: 'FFE2E8F0' } }
                     };
-                    // Highlight baris yang mengalami delay 2 detik
-                    if (d.delay_sec > 1 && (c === 1 || c === 16)) {
+                    // Highlight baris yang mengalami delay lebih dari 2.5 detik (di atas interval kirim ESP32 2s)
+                    if (d.delay_sec > 2.5 && (c === 1 || c === 16)) {
                         cell.font = { name: 'Arial', size: 9, bold: true, color: { argb: 'FFB45309' } };
                         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
                     } else if (i % 2 === 1) {
