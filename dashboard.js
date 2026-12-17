@@ -1773,24 +1773,64 @@ function updateConnectionBadge(isConnected) {
 }
 
 /**
- * Memperbarui Indikator Latensi Pengiriman Data (Latency ms) pada Header Dashboard
+ * Menyimpan nilai latensi internal untuk log laporan Excel (tanpa menampilkan badge latensi di header)
  */
 function updateLatencyUI(latencyMs) {
     if (typeof latencyMs !== 'number' || isNaN(latencyMs) || latencyMs <= 0) return;
     SubstationState.data.latency_ms = latencyMs;
-    const valEl = document.getElementById('latencyVal');
-    const valShortEl = document.getElementById('latencyValShort');
-    const badge = document.getElementById('latencyBadge');
-    const rounded = Math.round(latencyMs);
-    const formatted = `${rounded} ms`;
+}
 
-    if (valEl) valEl.textContent = formatted;
-    if (valShortEl) valShortEl.textContent = formatted;
+/**
+ * Memperbarui Indikator Kecepatan Sinyal WiFi (Mbps) pada Header Dashboard secara real-time
+ */
+function updateWifiSpeedUI() {
+    const valEl = document.getElementById('wifiSpeedVal');
+    const valShortEl = document.getElementById('wifiSpeedValShort');
+    const badge = document.getElementById('wifiSpeedBadge');
+    const icon = document.getElementById('wifiSpeedIcon');
+    if (!valEl && !valShortEl) return;
 
-    const ratingClass = rounded < 100 ? 'latency-val-fast' : (rounded < 300 ? 'latency-val-medium' : 'latency-val-slow');
-    if (valEl) valEl.className = ratingClass;
-    if (valShortEl) valShortEl.className = ratingClass;
-    if (badge) badge.title = `Latensi Pengiriman Data ESP32 -> Firebase -> Dashboard: ${rounded} ms`;
+    if (!navigator.onLine) {
+        if (valEl) { valEl.textContent = 'Offline'; valEl.className = 'latency-val-slow'; }
+        if (valShortEl) { valShortEl.textContent = 'Offline'; valShortEl.className = 'latency-val-slow'; }
+        if (icon) icon.style.color = '#dc2626';
+        if (badge) badge.title = 'Koneksi WiFi / Internet Terputus';
+        return;
+    }
+
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (conn && typeof conn.downlink === 'number' && conn.downlink > 0) {
+        const mbps = conn.downlink;
+        const formatted = Number.isInteger(mbps) ? `${mbps} Mbps` : `${mbps.toFixed(1)} Mbps`;
+        const ratingClass = mbps >= 5 ? 'latency-val-fast' : (mbps >= 1.5 ? 'latency-val-medium' : 'latency-val-slow');
+        const iconColor = mbps >= 5 ? '#059669' : (mbps >= 1.5 ? '#d97706' : '#dc2626');
+        const netType = conn.effectiveType ? conn.effectiveType.toUpperCase() : 'WiFi';
+
+        if (valEl) { valEl.textContent = formatted; valEl.className = ratingClass; }
+        if (valShortEl) { valShortEl.textContent = formatted; valShortEl.className = ratingClass; }
+        if (icon) icon.style.color = iconColor;
+        if (badge) badge.title = `Kecepatan Koneksi WiFi: ${formatted} (${netType})`;
+    } else {
+        // Fallback untuk browser yang tidak mendukung Network Information API (misal Safari/Firefox)
+        const lat = Number(SubstationState.data.latency_ms || 0);
+        const estText = lat > 0 ? (lat < 150 ? 'Stabil' : (lat < 500 ? 'Normal' : 'Lambat')) : 'Online';
+        const ratingClass = lat > 0 && lat >= 500 ? 'latency-val-medium' : 'latency-val-fast';
+        if (valEl) { valEl.textContent = estText; valEl.className = ratingClass; }
+        if (valShortEl) { valShortEl.textContent = estText; valShortEl.className = ratingClass; }
+        if (icon) icon.style.color = '#059669';
+        if (badge) badge.title = 'Status Koneksi Jaringan WiFi: Online';
+    }
+}
+
+function initWifiSpeedMonitor() {
+    updateWifiSpeedUI();
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (conn && typeof conn.addEventListener === 'function') {
+        conn.addEventListener('change', updateWifiSpeedUI);
+    }
+    window.addEventListener('online', updateWifiSpeedUI);
+    window.addEventListener('offline', updateWifiSpeedUI);
+    setInterval(updateWifiSpeedUI, 5000);
 }
 
 // ==============================================================================
@@ -3114,6 +3154,7 @@ document.addEventListener('DOMContentLoaded', () => {
     checkAuthSession();
     updateTopClock();
     setInterval(updateTopClock, 200); // 200ms polling eliminates clock second phase lag
+    initWifiSpeedMonitor();
 
     if (typeof RealtimeSubstationLogger !== 'undefined') {
         RealtimeSubstationLogger.init();
