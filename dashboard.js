@@ -2023,37 +2023,24 @@ const RealtimeSubstationLogger = {
             const json = await resp.json();
             if (!json || json.status !== 'success') return 0;
 
-            const existing = this.get30MinSnapshots(targetDate);
+            const cloudOnly = {};
             let mergedCount = 0;
 
-            // Format baru: rata-rata 30 menit (json.slots, indeks 0..47)
+            // Hanya ambil data FINAL yang sudah benar-benar tersimpan di Google Sheets (Log_30Menit_PQM).
+            // Slot yang masih berjalan (google_sheets_live_avg / locked: false) sengaja diabaikan.
             if (json.slots && typeof json.slots === 'object') {
                 Object.keys(json.slots).forEach((sKey) => {
                     const cloudSnap = json.slots[sKey];
                     if (!cloudSnap || !cloudSnap.f1 || !cloudSnap.f2) return;
-                    // Data final dari Google Sheets (Log_30Menit_PQM) selalu diprioritaskan
-                    if (cloudSnap.source === 'google_sheets' || !existing[sKey] || !existing[sKey].locked) {
-                        existing[sKey] = cloudSnap;
-                        mergedCount++;
-                    }
-                });
-            } else if (json.hours && typeof json.hours === 'object') {
-                // Fallback kompatibilitas jika Apps Script masih versi lama (per 1 jam)
-                Object.keys(json.hours).forEach((hKey) => {
-                    const hNum = Number(hKey);
-                    const cloudSnap = json.hours[hKey];
-                    if (isNaN(hNum) || !cloudSnap || !cloudSnap.f1 || !cloudSnap.f2) return;
-                    const slotKey = String(hNum * 2);
-                    if (!existing[slotKey] || !existing[slotKey].locked) {
-                        existing[slotKey] = cloudSnap;
+                    if (cloudSnap.source === 'google_sheets' && cloudSnap.locked !== false) {
+                        cloudOnly[sKey] = cloudSnap;
                         mergedCount++;
                     }
                 });
             }
 
-            if (mergedCount > 0) {
-                localStorage.setItem(this.getSlotStorageKey(targetDate), JSON.stringify(existing));
-            }
+            // Simpan hasil sinkronisasi murni dari Google Sheets (menghapus sisa cache lokal yang belum final)
+            localStorage.setItem(this.getSlotStorageKey(targetDate), JSON.stringify(cloudOnly));
             return mergedCount;
         } catch (err) {
             console.warn('Gagal sinkronisasi data rata-rata 30 menit dari Cloud:', err);
@@ -2289,35 +2276,18 @@ function closeExportModal() {
 }
 
 /**
- * Menghasilkan data log parameter kelistrikan RATA-RATA 30 MENIT (48 slot: 00:00 s.d 23:30)
- * mengikuti interval 30 menit alat PQM Kyoritsu.
- * Data berasal murni dari rata-rata 30 menit Google Sheets (Log_30Menit_PQM) / akumulator lokal
- * (slot yang belum terekam ditampilkan '-' tanpa angka dummy agar perbandingan PQM akurat 100%).
+ * Menghasilkan data log parameter kelistrikan RATA-RATA 30 MENIT (48 slot: 00:30 s.d 24:00)
+ * mengikuti interval 30 menit alat PQM Kyoritsu KEW 6315.
+ * HANYA menampilkan slot yang SUDAH FINAL tersimpan di Cloud / Google Sheets (Log_30Menit_PQM).
+ * Slot yang belum masuk ke Google Sheets (termasuk slot yang masih berjalan) ditampilkan '-'.
  */
 function generate24HourData(dateStr, feederId) {
     const rows = [];
 
-    const now = new Date();
-    const yyyy = now.getFullYear();
-    const mm = String(now.getMonth() + 1).padStart(2, '0');
-    const dd = String(now.getDate()).padStart(2, '0');
-    const todayStr = `${yyyy}-${mm}-${dd}`;
-    const currentSlot = now.getHours() * 2 + (now.getMinutes() >= 30 ? 1 : 0); // 0..47
-
-    const isToday = (dateStr === todayStr);
-    const isFutureDate = (dateStr > todayStr);
-
-    // Ambil data rata-rata 30 menit dari Google Sheets / localStorage
+    // Ambil data rata-rata 30 menit hasil sinkronisasi dari Google Sheets
     const slotSnapshots = (typeof RealtimeSubstationLogger !== 'undefined')
         ? RealtimeSubstationLogger.get30MinSnapshots(dateStr)
         : {};
-
-    // Nilai live saat ini (hanya fallback untuk slot 30 menit yang sedang berjalan saat ini)
-    const liveFeeder = SubstationState.data[feederId] || SubstationState.data.f1;
-    const tempState = SubstationState.data.temperature || {};
-    const liveTempTrafo = (tempState.trafo !== undefined && !isNaN(tempState.trafo)) ? Number(tempState.trafo) : (liveFeeder.temp_trafo || 36.8);
-    const liveTempFuse = (tempState.fuse !== undefined && !isNaN(tempState.fuse)) ? Number(tempState.fuse) : (liveFeeder.temp_fuse || 54.2);
-    const liveLatency = Number(SubstationState.data.latency_ms || 45.0);
 
     const makeEmptyRow = (slotIndex, pqmTime, periodLabel) => ({
         slot: slotIndex,
@@ -2344,17 +2314,17 @@ function generate24HourData(dateStr, feederId) {
         const pqmTime = `${String(endH).padStart(2, '0')}:${endM}`;
         const periodLabel = `${startLabel}-${pqmTime}`;
 
-        const isFutureSlot = isFutureDate || (isToday && slot > currentSlot);
-        if (isFutureSlot) {
-            rows.push(makeEmptyRow(slot, pqmTime, periodLabel));
-            continue;
-        }
-
         const slotRec = slotSnapshots ? slotSnapshots[slot] : null;
-        const snap = (slotRec && slotRec[feederId]) ? slotRec[feederId] : null;
+        const isFinalCloudRecord = Boolean(
+            slotRec &&
+            slotRec.source === 'google_sheets' &&
+            slotRec.locked !== false &&
+            slotRec[feederId]
+        );
 
-        // KASUS 1: Slot memiliki data rata-rata 30 menit nyata (dari Google Sheets atau akumulator browser)
-        if (snap) {
+        // Hanya tampilkan jika sudah benar-benar tercatat final di tab Log_30Menit_PQM Google Sheets
+        if (isFinalCloudRecord) {
+            const snap = slotRec[feederId];
             rows.push({
                 slot: slot,
                 hour: pqmTime,
@@ -2375,41 +2345,7 @@ function generate24HourData(dateStr, feederId) {
             continue;
         }
 
-        // KASUS 2: Slot 30 menit yang sedang berjalan saat ini (hari ini) jika akumulator belum sempat tersimpan
-        if (isToday && slot === currentSlot) {
-            const vrn = Number((liveFeeder.vrn || 0).toFixed(1));
-            const vsn = Number((liveFeeder.vsn || 0).toFixed(1));
-            const vtn = Number((liveFeeder.vtn || 0).toFixed(1));
-            const vrs = Number((liveFeeder.vrs || vrn * 1.732).toFixed(1));
-            const vst = Number((liveFeeder.vst || vsn * 1.732).toFixed(1));
-            const vtr = Number((liveFeeder.vtr || vtn * 1.732).toFixed(1));
-
-            rows.push({
-                slot: slot,
-                hour: pqmTime,
-                hourLabel: pqmTime,
-                pqmTime: pqmTime,
-                periodLabel: periodLabel,
-                hasData: true,
-                vrn, vsn, vtn, vrs, vst, vtr,
-                ir: Number((liveFeeder.ir || 0).toFixed(2)),
-                is: Number((liveFeeder.is || 0).toFixed(2)),
-                it: Number((liveFeeder.it || 0).toFixed(2)),
-                in: Number((liveFeeder.in || 0).toFixed(2)),
-                p: Number((liveFeeder.p || 0).toFixed(2)),
-                q: Number((liveFeeder.q || 0).toFixed(2)),
-                s: Number((liveFeeder.s || 0).toFixed(2)),
-                pf: Number((liveFeeder.pf || 0).toFixed(3)),
-                freq: Number((liveFeeder.freq || 50).toFixed(2)),
-                energy: Number((liveFeeder.energy || 0).toFixed(2)),
-                temp_trafo: Number(liveTempTrafo.toFixed(1)),
-                temp_fuse: Number(liveTempFuse.toFixed(1)),
-                latency_ms: Number(liveLatency.toFixed(1))
-            });
-            continue;
-        }
-
-        // KASUS 3: Slot lampau yang belum terekam (sebelum Apps Script aktif) -> tampilkan '-' (tanpa data palsu)
+        // Slot belum selesai / belum masuk ke Google Sheets -> tampilkan '-'
         rows.push(makeEmptyRow(slot, pqmTime, periodLabel));
     }
 
@@ -2555,25 +2491,32 @@ function render24HourChartToImage(canvas, data24h, chartType, feederTitle) {
 }
 
 /**
- * Eksekusi utama: Menyusun dokumen Excel (.xlsx) dengan SEMUA 4 GRAFIK dan Tabel Log 24 Jam
+ * Eksekusi utama: Menyusun dokumen Excel (.xlsx) Tabel Log Rata-Rata 30 Menit (Tanpa Grafik)
+ * Hanya mengunduh data yang sudah benar-benar tercatat final di Cloud / Google Sheets.
  */
 async function executeDownloadExcel() {
     const btn = document.getElementById('btnDownloadExcel');
     const originalText = btn.innerHTML;
     btn.disabled = true;
-    btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Menyusun Grafik & Tabel Excel...</span>';
+    btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Mengambil Data Cloud...</span>';
 
     const dateStr = document.getElementById('expDate').value || new Date().toISOString().split('T')[0];
     const feederChoice = document.getElementById('expFeeder').value;
-    const canvas = document.getElementById('exportCanvasHidden');
 
     try {
-        // Sinkronisasi snapshot 24 jam dari Google Sheets (Cloud) jika URL Google Apps Script sudah diisi
+        // Wajib sinkronisasi data final dari Google Sheets (Cloud) terlebih dahulu
+        let cloudSlotCount = 0;
         if (typeof RealtimeSubstationLogger !== 'undefined' && RealtimeSubstationLogger.getGoogleScriptUrl()) {
-            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Mengambil Data Cloud & Menyusun Excel...</span>';
-            await RealtimeSubstationLogger.syncCloudSnapshots(dateStr);
-            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Menyusun Grafik & Tabel Excel...</span>';
+            cloudSlotCount = await RealtimeSubstationLogger.syncCloudSnapshots(dateStr);
         }
+
+        const checkRows = generate24HourData(dateStr, 'f1').filter(d => d.hasData);
+        if (cloudSlotCount === 0 && checkRows.length === 0) {
+            alert(`Belum ada data final di Cloud / Google Sheets (Log_30Menit_PQM) untuk tanggal ${dateStr}.\n\nData baru dapat diunduh setelah minimal 1 periode 30 menit selesai tercatat di Spreadsheet.`);
+            return;
+        }
+
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Menyusun Tabel Laporan Excel...</span>';
 
         const feedersToExport = [];
         if (feederChoice === 'both') {
@@ -2597,13 +2540,8 @@ async function executeDownloadExcel() {
                     pageSetup: { orientation: 'landscape', fitToPage: true, fitToWidth: 1 }
                 });
 
-                // Generate data log parameter 24 jam
+                // Ambil data log rata-rata 30 menit murni dari Google Sheets
                 const data24h = generate24HourData(dateStr, feeder.id);
-
-                // Render 3 grafik 24 Jam (Tegangan, Arus, Suhu) secara berurutan ke Base64 Image
-                const imgVoltage = await render24HourChartToImage(canvas, data24h, 'voltage', feeder.title);
-                const imgCurrent = await render24HourChartToImage(canvas, data24h, 'current', feeder.title);
-                const imgTemp    = await render24HourChartToImage(canvas, data24h, 'temp', feeder.title);
 
                 // Baris Kop Surat Resmi PLN (A1 s.d T1 - 20 Kolom termasuk Energi kWh)
                 sheet.mergeCells('A1:T1');
@@ -2630,44 +2568,16 @@ async function executeDownloadExcel() {
                 // Spacing row
                 sheet.getRow(4).height = 10;
 
-                // Tambahkan 3 Gambar Grafik ke Sheet (Tegangan, Arus, dan Suhu)
-                // 1. Top-Left: Grafik Tegangan 3-Fasa (Kolom B s.d I, Baris 5-19)
-                const idVoltage = workbook.addImage({ base64: imgVoltage, extension: 'png' });
-                sheet.addImage(idVoltage, {
-                    tl: { col: 1, row: 4 }, // Kolom B, Baris 5
-                    ext: { width: 540, height: 270 }
-                });
-
-                // 2. Top-Right: Grafik Arus 3-Fasa & Netral (Kolom J s.d R, Baris 5-19)
-                const idCurrent = workbook.addImage({ base64: imgCurrent, extension: 'png' });
-                sheet.addImage(idCurrent, {
-                    tl: { col: 9, row: 4 }, // Kolom J, Baris 5
-                    ext: { width: 540, height: 270 }
-                });
-
-                // 3. Bottom-Center: Grafik Suhu Operasional Trafo & Fuse (Kolom F, Baris 21-35)
-                const idTemp = workbook.addImage({ base64: imgTemp, extension: 'png' });
-                sheet.addImage(idTemp, {
-                    tl: { col: 5, row: 20 }, // Kolom F (Center), Baris 21
-                    ext: { width: 540, height: 270 }
-                });
-
-                // Set tinggi baris area grafik (Baris 5-19 dan Baris 21-35)
-                for (let r = 5; r <= 19; r++) sheet.getRow(r).height = 18.5;
-                sheet.getRow(20).height = 12; // Spacing antara baris grafik atas & bawah
-                for (let r = 21; r <= 35; r++) sheet.getRow(r).height = 18.5;
-                sheet.getRow(36).height = 12; // Spacing sebelum tabel data
-
-                // Baris 37: Judul Tabel Data Log Lengkap
-                sheet.mergeCells('A37:T37');
-                const titleTable = sheet.getCell('A37');
+                // Baris 5: Judul Tabel Data Log Lengkap (langsung di bawah kop, tanpa grafik)
+                sheet.mergeCells('A5:T5');
+                const titleTable = sheet.getCell('A5');
                 titleTable.value = 'TABEL DATA LOG RATA-RATA 30 MENIT (MODE PQM KYORITSU KEW 6315: 00:30 s.d 24:00)';
                 titleTable.font = { name: 'Arial', size: 11, bold: true, color: { argb: 'FF1E293B' } };
                 titleTable.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
                 titleTable.alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
-                sheet.getRow(37).height = 24;
+                sheet.getRow(5).height = 24;
 
-                // Baris 38: Header Kolom Tabel (20 Kolom termasuk Energi kWh & Latensi)
+                // Baris 6: Header Kolom Tabel (20 Kolom termasuk Energi kWh & Latensi)
                 const headers = [
                     'Waktu PQM (30m)', 'V R-N (V)', 'V S-N (V)', 'V T-N (V)',
                     'V R-S (V)', 'V S-T (V)', 'V T-R (V)',
@@ -2675,7 +2585,7 @@ async function executeDownloadExcel() {
                     'P (kW)', 'Q (kVAR)', 'S (kVA)', 'Cos φ', 'Freq (Hz)', 'Energi (kWh)',
                     'Suhu Trafo (°C)', 'Suhu Fuse (°C)', 'Latency (ms)'
                 ];
-                const headerRow = sheet.getRow(38);
+                const headerRow = sheet.getRow(6);
                 headerRow.values = headers;
                 headerRow.height = 25;
 
@@ -2692,9 +2602,9 @@ async function executeDownloadExcel() {
                     };
                 });
 
-                // Baris 39 s.d 86: Isi 48 Baris Data Rata-Rata 30 Menit (Waktu PQM 00:30 s.d 24:00)
+                // Baris 7 s.d 54: Isi 48 Baris Data Rata-Rata 30 Menit (Waktu PQM 00:30 s.d 24:00)
                 data24h.forEach((d, i) => {
-                    const rowIdx = 39 + i;
+                    const rowIdx = 7 + i;
                     const r = sheet.getRow(rowIdx);
                     const timeColLabel = `${d.pqmTime} (${d.periodLabel})`;
                     if (d.hasData) {
@@ -2737,7 +2647,7 @@ async function executeDownloadExcel() {
                 });
 
                 // Baris Ringkasan Rata-Rata Harian (dinamis tepat di bawah 48 baris data)
-                const avgRow = sheet.getRow(39 + data24h.length);
+                const avgRow = sheet.getRow(7 + data24h.length);
                 const recordedRows = data24h.filter(d => d.hasData);
                 const count = recordedRows.length;
                 const calcAvg = (key, dec = 2) => count > 0 ? Number((recordedRows.reduce((acc, cur) => acc + (cur[key] || 0), 0) / count).toFixed(dec)) : '-';
@@ -2784,8 +2694,8 @@ async function executeDownloadExcel() {
             link.click();
             document.body.removeChild(link);
         } else {
-            // Fallback jika offline: unduh format spreadsheet XML (.xls) terpadu dengan 4 grafik
-            await exportFallbackSpreadsheet(feedersToExport, dateStr, canvas);
+            // Fallback jika offline: unduh format spreadsheet (.xls) tabel saja tanpa grafik
+            await exportFallbackSpreadsheet(feedersToExport, dateStr);
         }
 
         closeExportModal();
@@ -2800,9 +2710,9 @@ async function executeDownloadExcel() {
 
 /**
  * Fallback jika CDN ExcelJS belum selesai dimuat:
- * Menghasilkan file Excel (.xls) berstandar MIME dengan SEMUA 4 grafik & tabel terpadu.
+ * Menghasilkan file Excel (.xls) tabel rata-rata 30 menit (tanpa grafik).
  */
-async function exportFallbackSpreadsheet(feeders, dateStr, canvas) {
+async function exportFallbackSpreadsheet(feeders, dateStr) {
     let html = `
     <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
     <head><meta charset="utf-8"></head>
@@ -2810,25 +2720,12 @@ async function exportFallbackSpreadsheet(feeders, dateStr, canvas) {
 
     for (const feeder of feeders) {
         const data24h = generate24HourData(dateStr, feeder.id);
-        const imgVoltage = await render24HourChartToImage(canvas, data24h, 'voltage', feeder.title);
-        const imgCurrent = await render24HourChartToImage(canvas, data24h, 'current', feeder.title);
-        const imgTemp    = await render24HourChartToImage(canvas, data24h, 'temp', feeder.title);
 
         html += `
         <div style="margin-bottom: 40px;">
             <h2 style="color: #1e3a8a; text-align: center; margin-bottom: 4px;">PT PLN (PERSERO) UP3 CENGKARENG</h2>
-            <h3 style="text-align: center; margin-top: 0; margin-bottom: 4px;">LAPORAN TELEMETRI PENGUKURAN PARAMETER KELISTRIKAN 24 JAM</h3>
+            <h3 style="text-align: center; margin-top: 0; margin-bottom: 4px;">LAPORAN TELEMETRI RATA-RATA 30 MENIT (MODE PQM KYORITSU) - 24 JAM</h3>
             <p style="text-align: center; color: #475569; margin-top: 0;">Gardu: DK-186 | Jurusan: ${feeder.title} | Tanggal: ${dateStr}</p>
-            <br/>
-            <table border="0" cellpadding="8" style="margin: auto;">
-                <tr>
-                    <td><img src="${imgVoltage}" width="500" height="250" style="border: 1px solid #cbd5e1;" /></td>
-                    <td><img src="${imgCurrent}" width="500" height="250" style="border: 1px solid #cbd5e1;" /></td>
-                </tr>
-                <tr>
-                    <td colspan="2" align="center"><img src="${imgTemp}" width="500" height="250" style="border: 1px solid #cbd5e1;" /></td>
-                </tr>
-            </table>
             <br/>
             <h4 style="background: #e2e8f0; padding: 6px; margin-bottom: 0;">TABEL DATA LOG RATA-RATA 30 MENIT (MODE PQM KYORITSU KEW 6315: 00:30 s.d 24:00)</h4>
             <table border="1" style="border-collapse: collapse; font-family: Arial; font-size: 11px; width: 100%;">

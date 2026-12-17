@@ -890,7 +890,7 @@
                     <!-- Segmented Tab Header di Dalam Modal -->
                     <div class="modal-tab-header">
                         <button class="modal-tab-btn active" id="modalTabBtn24h" onclick="switchExportModalTab('24h')">
-                            <i class="fa-solid fa-chart-line"></i> Laporan 24 Jam (+3 Grafik)
+                            <i class="fa-solid fa-table"></i> Laporan 24 Jam (Mode PQM)
                         </button>
                         <button class="modal-tab-btn" id="modalTabBtnTimestamp" onclick="switchExportModalTab('timestamp')">
                             <i class="fa-solid fa-stopwatch"></i> Log Timestamp Tiap Detik
@@ -899,10 +899,8 @@
 
                     <!-- TAB 1: Laporan 24 Jam -->
                     <div id="exportTabContent24h">
-                        <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 1.1rem; line-height: 1.4;">
-                            Dokumen Excel (.xlsx) menggabungkan <strong>3 Grafik Pengukuran 24 Jam</strong>,
-                            <strong>Tabel Log Parameter Kelistrikan Lengkap</strong> (Tegangan R-S-T, Arus, Daya, Cos φ,
-                            Frekuensi, dan Suhu), serta <strong>Pengujian Latensi Pengiriman Data (Latency ms &amp; Rata-rata)</strong>.
+                        <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 1rem; line-height: 1.5;">
+                            Dokumen Excel (.xlsx) berisi <strong>Tabel Log Rata-Rata 30 Menit</strong> (selaras PQM Kyoritsu KEW 6315) yang diambil langsung dari data final Cloud / Google Sheets (<code>Log_30Menit_PQM</code>).
                         </p>
 
                         <div class="form-group">
@@ -919,17 +917,17 @@
                             </select>
                         </div>
 
-                        <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 8px; padding: 0.85rem; margin-top: 0.5rem;">
-                            <div style="display: flex; align-items: center; gap: 0.5rem; color: #10b981; font-weight: 700; font-size: 0.85rem; margin-bottom: 0.4rem;">
-                                <i class="fa-solid fa-layer-group"></i> 3 Grafik Otomatis Disematkan Sekaligus:
+                        <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 10px; padding: 0.85rem 0.95rem; margin-top: 0.5rem;">
+                            <div style="display: flex; align-items: center; gap: 0.5rem; color: #10b981; font-weight: 700; font-size: 0.82rem; margin-bottom: 0.45rem;">
+                                <i class="fa-solid fa-cloud-arrow-down"></i> Parameter Tabel Laporan (48 Slot / 30 Menit):
                             </div>
-                            <ul style="margin: 0; padding-left: 1.2rem; font-size: 0.78rem; color: var(--text-normal); line-height: 1.5;">
-                                <li><strong>Grafik Tegangan 3-Fasa:</strong> Kurva fasa R, S, T (24 Jam)</li>
-                                <li><strong>Grafik Arus 3-Fasa &amp; Netral:</strong> Kurva arus R, S, T, N (24 Jam)</li>
-                                <li><strong>Grafik Suhu Operasional:</strong> Suhu Trafo &amp; Suhu NH Fuse PHB-TR (24 Jam)</li>
+                            <ul style="margin: 0; padding-left: 1.15rem; font-size: 0.77rem; color: var(--text-normal); line-height: 1.55;">
+                                <li><strong>Tegangan &amp; Arus:</strong> V L-N (R, S, T), V L-L (R-S, S-T, T-R), Arus (R, S, T, Netral)</li>
+                                <li><strong>Daya &amp; Energi:</strong> Daya Aktif (kW), Reaktif (kVAR), Semu (kVA), Cos φ, Frekuensi (Hz), Energi (kWh)</li>
+                                <li><strong>Kondisi Gardu:</strong> Suhu Trafo (°C), Suhu NH Fuse (°C), dan Latency (ms)</li>
                             </ul>
                             <small style="display: block; margin-top: 0.5rem; font-size: 0.72rem; color: var(--text-muted);">
-                                Ketiga grafik disusun rapi di atas tabel log parameter kelistrikan di dalam file Excel.
+                                Hanya periode 30 menit yang sudah tercatat final di Cloud/Spreadsheet yang ditampilkan.
                             </small>
                         </div>
                     </div>
