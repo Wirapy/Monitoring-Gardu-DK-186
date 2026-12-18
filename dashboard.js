@@ -1378,9 +1378,14 @@ async function fetchFirebaseData() {
 function parseAndApplyFirebaseTelemetry(payload) {
     if (!payload || typeof payload !== 'object') return;
 
-    // Baca latensi jaringan dari ESP32 jika tersedia
+    // Baca latensi jaringan & kekuatan sinyal WiFi RSSI dari ESP32 jika tersedia
     if (payload.latency_ms !== undefined) {
         updateLatencyUI(Number(payload.latency_ms));
+    }
+    const garduRssi = payload.wifi_rssi_dbm !== undefined ? payload.wifi_rssi_dbm
+                    : (payload.wifi_rssi !== undefined ? payload.wifi_rssi : payload.rssi);
+    if (garduRssi !== undefined && garduRssi !== null) {
+        updateEsp32WifiRssiUI(Number(garduRssi));
     }
 
     // Ingest status PLN, system status & alarm dari payload ESP32
@@ -1594,6 +1599,14 @@ function parseAndApplyHybridTelemetry(raw) {
     const data = (raw.hybrid && typeof raw.hybrid === 'object') ? raw.hybrid :
                  ((raw.source && typeof raw.source === 'object') ? raw.source : raw);
 
+    // Baca kekuatan sinyal WiFi modem ESP32 (wifi_rssi_dbm dari ESP32S3_Hybrid_Fixed.ino)
+    const hybridRssi = data.wifi_rssi_dbm !== undefined ? data.wifi_rssi_dbm
+                     : (raw.wifi_rssi_dbm !== undefined ? raw.wifi_rssi_dbm
+                     : (data.rssi !== undefined ? data.rssi : raw.rssi));
+    if (hybridRssi !== undefined && hybridRssi !== null) {
+        updateEsp32WifiRssiUI(Number(hybridRssi));
+    }
+
     // 1. PLN (AC)
     const pln = data.pln || {};
     if (pln.voltage_v !== undefined) s.pln.v = Number(pln.voltage_v);
@@ -1781,9 +1794,58 @@ function updateLatencyUI(latencyMs) {
 }
 
 /**
- * Memperbarui Indikator Kecepatan Sinyal WiFi (Mbps) pada Header Dashboard secara real-time
+ * Memperbarui Indikator Kekuatan Sinyal WiFi Modem ESP32 (RSSI dBm & %) pada Header Dashboard
+ */
+function updateEsp32WifiRssiUI(rssiDbm) {
+    if (typeof rssiDbm !== 'number' || isNaN(rssiDbm) || rssiDbm >= 0 || rssiDbm < -120) return;
+
+    SubstationState.data.esp_wifi_rssi_dbm = Math.round(rssiDbm);
+    const rssi = SubstationState.data.esp_wifi_rssi_dbm;
+    const pct = Math.min(100, Math.max(0, Math.round(2 * (rssi + 100))));
+
+    const valEl = document.getElementById('wifiSpeedVal');
+    const valShortEl = document.getElementById('wifiSpeedValShort');
+    const badge = document.getElementById('wifiSpeedBadge');
+    const icon = document.getElementById('wifiSpeedIcon');
+    if (!valEl && !valShortEl) return;
+
+    let quality = 'Kuat';
+    let ratingClass = 'latency-val-fast';
+    let iconColor = '#059669';
+    if (rssi >= -60) {
+        quality = 'Sangat Kuat';
+        ratingClass = 'latency-val-fast';
+        iconColor = '#059669';
+    } else if (rssi >= -72) {
+        quality = 'Baik';
+        ratingClass = 'latency-val-fast';
+        iconColor = '#059669';
+    } else if (rssi >= -82) {
+        quality = 'Cukup';
+        ratingClass = 'latency-val-medium';
+        iconColor = '#d97706';
+    } else {
+        quality = 'Lemah';
+        ratingClass = 'latency-val-slow';
+        iconColor = '#dc2626';
+    }
+
+    if (valEl) { valEl.textContent = `${rssi} dBm (${pct}%)`; valEl.className = ratingClass; }
+    if (valShortEl) { valShortEl.textContent = `${rssi} dBm`; valShortEl.className = ratingClass; }
+    if (icon) icon.style.color = iconColor;
+    if (badge) badge.title = `Sinyal WiFi Modem ESP32 (4G-UFI-1991): ${rssi} dBm (${pct}% — ${quality})`;
+}
+
+/**
+ * Fallback status WiFi jika data RSSI dari ESP32 belum diterima
  */
 function updateWifiSpeedUI() {
+    // Jika sinyal WiFi asli dari ESP32 sudah diterima, pertahankan tampilan RSSI ESP32
+    if (typeof SubstationState.data.esp_wifi_rssi_dbm === 'number') {
+        updateEsp32WifiRssiUI(SubstationState.data.esp_wifi_rssi_dbm);
+        return;
+    }
+
     const valEl = document.getElementById('wifiSpeedVal');
     const valShortEl = document.getElementById('wifiSpeedValShort');
     const badge = document.getElementById('wifiSpeedBadge');
@@ -1794,43 +1856,20 @@ function updateWifiSpeedUI() {
         if (valEl) { valEl.textContent = 'Offline'; valEl.className = 'latency-val-slow'; }
         if (valShortEl) { valShortEl.textContent = 'Offline'; valShortEl.className = 'latency-val-slow'; }
         if (icon) icon.style.color = '#dc2626';
-        if (badge) badge.title = 'Koneksi WiFi / Internet Terputus';
+        if (badge) badge.title = 'Koneksi Jaringan Terputus';
         return;
     }
 
-    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-    if (conn && typeof conn.downlink === 'number' && conn.downlink > 0) {
-        const mbps = conn.downlink;
-        const formatted = Number.isInteger(mbps) ? `${mbps} Mbps` : `${mbps.toFixed(1)} Mbps`;
-        const ratingClass = mbps >= 5 ? 'latency-val-fast' : (mbps >= 1.5 ? 'latency-val-medium' : 'latency-val-slow');
-        const iconColor = mbps >= 5 ? '#059669' : (mbps >= 1.5 ? '#d97706' : '#dc2626');
-        const netType = conn.effectiveType ? conn.effectiveType.toUpperCase() : 'WiFi';
-
-        if (valEl) { valEl.textContent = formatted; valEl.className = ratingClass; }
-        if (valShortEl) { valShortEl.textContent = formatted; valShortEl.className = ratingClass; }
-        if (icon) icon.style.color = iconColor;
-        if (badge) badge.title = `Kecepatan Koneksi WiFi: ${formatted} (${netType})`;
-    } else {
-        // Fallback untuk browser yang tidak mendukung Network Information API (misal Safari/Firefox)
-        const lat = Number(SubstationState.data.latency_ms || 0);
-        const estText = lat > 0 ? (lat < 150 ? 'Stabil' : (lat < 500 ? 'Normal' : 'Lambat')) : 'Online';
-        const ratingClass = lat > 0 && lat >= 500 ? 'latency-val-medium' : 'latency-val-fast';
-        if (valEl) { valEl.textContent = estText; valEl.className = ratingClass; }
-        if (valShortEl) { valShortEl.textContent = estText; valShortEl.className = ratingClass; }
-        if (icon) icon.style.color = '#059669';
-        if (badge) badge.title = 'Status Koneksi Jaringan WiFi: Online';
-    }
+    if (valEl) { valEl.textContent = 'Menunggu ESP32...'; valEl.className = 'latency-val-medium'; }
+    if (valShortEl) { valShortEl.textContent = '-- dBm'; valShortEl.className = 'latency-val-medium'; }
+    if (icon) icon.style.color = '#0284c7';
+    if (badge) badge.title = 'Menunggu pembacaan sinyal WiFi (RSSI dBm) dari ESP32-S3...';
 }
 
 function initWifiSpeedMonitor() {
     updateWifiSpeedUI();
-    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-    if (conn && typeof conn.addEventListener === 'function') {
-        conn.addEventListener('change', updateWifiSpeedUI);
-    }
     window.addEventListener('online', updateWifiSpeedUI);
     window.addEventListener('offline', updateWifiSpeedUI);
-    setInterval(updateWifiSpeedUI, 5000);
 }
 
 // ==============================================================================
