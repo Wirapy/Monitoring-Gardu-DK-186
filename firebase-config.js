@@ -13,6 +13,11 @@ window.FIREBASE_CONFIG = {
     // 1 URL Firebase Realtime Database yang sama:
     databaseURL: "https://monitoring-gardu-dk-186-default-rtdb.asia-southeast1.firebasedatabase.app/",
 
+    // Firebase Authentication (akun khusus baca / read-only untuk Web Dashboard)
+    apiKey: "AIzaSyBFfn8s8o8HlHQ6pMVl47Cei64GLrsiN8A",
+    authEmail: "admin@proyek.com",
+    authPassword: "DashboardWebDK186",
+
     // Node path di Realtime Database untuk Gardu Distribusi DK-186 (PHB-TR 2 Feeder)
     basePath: "gardu_dk186",
 

@@ -1248,8 +1248,114 @@ function applyHybridPayload(path, data) {
 }
 
 // ==============================================================================
-// 6. FIREBASE REALTIME DATABASE SYNC (DUAL-STREAMING: GARDU DK-186 & HYBRID)
+// 6. FIREBASE REALTIME DATABASE SYNC (DUAL-STREAMING + FIREBASE AUTH TOKEN)
 // ==============================================================================
+const FirebaseAuthManager = {
+    idToken: '',
+    expiresAt: 0,
+    refreshTimer: null,
+    inFlightPromise: null,
+
+    getConfig() {
+        const cfg = window.FIREBASE_CONFIG || {};
+        return {
+            apiKey: (cfg.apiKey || '').trim(),
+            email: (cfg.authEmail || '').trim(),
+            password: (cfg.authPassword || '').trim()
+        };
+    },
+
+    isConfigured() {
+        const c = this.getConfig();
+        return Boolean(c.apiKey && c.email && c.password);
+    },
+
+    buildAuthedUrl(baseUrl) {
+        if (!this.idToken) return baseUrl;
+        const sep = baseUrl.includes('?') ? '&' : '?';
+        return `${baseUrl}${sep}auth=${encodeURIComponent(this.idToken)}`;
+    },
+
+    loadCachedToken() {
+        try {
+            const raw = sessionStorage.getItem('gardu_dk186_fb_auth_token');
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (parsed && parsed.token && parsed.expiresAt && Date.now() < (parsed.expiresAt - 300000)) {
+                this.idToken = parsed.token;
+                this.expiresAt = parsed.expiresAt;
+            }
+        } catch (e) {}
+    },
+
+    saveCachedToken() {
+        try {
+            sessionStorage.setItem('gardu_dk186_fb_auth_token', JSON.stringify({
+                token: this.idToken,
+                expiresAt: this.expiresAt
+            }));
+        } catch (e) {}
+    },
+
+    scheduleRefresh() {
+        if (this.refreshTimer) clearTimeout(this.refreshTimer);
+        const msUntilRefresh = Math.max(60000, (this.expiresAt - Date.now()) - (10 * 60 * 1000));
+        this.refreshTimer = setTimeout(async () => {
+            const ok = await this.ensureToken(true);
+            if (ok) {
+                initFirebaseStreaming();
+            }
+        }, msUntilRefresh);
+    },
+
+    async ensureToken(force = false) {
+        if (!this.isConfigured()) return '';
+
+        if (!force && !this.idToken) {
+            this.loadCachedToken();
+        }
+        if (!force && this.idToken && Date.now() < (this.expiresAt - 300000)) {
+            this.scheduleRefresh();
+            return this.idToken;
+        }
+        if (this.inFlightPromise) return this.inFlightPromise;
+
+        const { apiKey, email, password } = this.getConfig();
+        const endpoint = `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`;
+
+        this.inFlightPromise = (async () => {
+            try {
+                const resp = await fetch(endpoint, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email, password, returnSecureToken: true })
+                });
+                if (!resp.ok) {
+                    console.warn('[Firebase Auth] Gagal login HTTP', resp.status);
+                    return '';
+                }
+                const data = await resp.json();
+                if (data && data.idToken) {
+                    this.idToken = data.idToken;
+                    const expiresInMs = Number(data.expiresIn || 3600) * 1000;
+                    this.expiresAt = Date.now() + expiresInMs;
+                    this.saveCachedToken();
+                    this.scheduleRefresh();
+                    return this.idToken;
+                }
+                return '';
+            } catch (err) {
+                console.warn('[Firebase Auth] Error koneksi login:', err);
+                return '';
+            } finally {
+                this.inFlightPromise = null;
+            }
+        })();
+
+        return this.inFlightPromise;
+    }
+};
+
 function initFirebaseStreaming() {
     if (SubstationState.eventSource) {
         try { SubstationState.eventSource.close(); } catch (e) {}
@@ -1267,7 +1373,7 @@ function initFirebaseStreaming() {
 
     // 1. Stream untuk Gardu DK-186 (/gardu_dk186.json)
     try {
-        const streamEndpoint = `${cleanUrl}/${SubstationState.firebasePath}.json`;
+        const streamEndpoint = FirebaseAuthManager.buildAuthedUrl(`${cleanUrl}/${SubstationState.firebasePath}.json`);
         const sse = new EventSource(streamEndpoint);
         SubstationState.eventSource = sse;
 
@@ -1292,6 +1398,11 @@ function initFirebaseStreaming() {
         });
 
         sse.onopen = () => updateConnectionBadge(true);
+        sse.onerror = () => {
+            if (sse.readyState === EventSource.CLOSED) {
+                scheduleFirebaseReconnect();
+            }
+        };
     } catch (err) {
         console.warn('Gagal streaming Gardu DK-186:', err);
     }
@@ -1299,7 +1410,7 @@ function initFirebaseStreaming() {
     // 2. Stream untuk Hybrid PLN-PLTS-Baterai
     try {
         const hPath = SubstationState.hybridPath || 'hybrid';
-        const hybridEndpoint = `${cleanUrl}/${hPath}.json`;
+        const hybridEndpoint = FirebaseAuthManager.buildAuthedUrl(`${cleanUrl}/${hPath}.json`);
         const hybridSse = new EventSource(hybridEndpoint);
         SubstationState.hybridEventSource = hybridSse;
 
@@ -1324,16 +1435,32 @@ function initFirebaseStreaming() {
         });
 
         hybridSse.onopen = () => updateConnectionBadge(true);
+        hybridSse.onerror = () => {
+            if (hybridSse.readyState === EventSource.CLOSED) {
+                scheduleFirebaseReconnect();
+            }
+        };
     } catch (err) {
         console.warn('Gagal streaming Hybrid:', err);
     }
 }
 
+let firebaseReconnectTimer = null;
+function scheduleFirebaseReconnect() {
+    if (firebaseReconnectTimer) return;
+    firebaseReconnectTimer = setTimeout(() => {
+        firebaseReconnectTimer = null;
+        if (navigator.onLine) {
+            restartDataEngine();
+        }
+    }, 3000);
+}
+
 async function fetchFirebaseData() {
-    if (!SubstationState.firebaseUrl) return;
+    if (!SubstationState.firebaseUrl || !navigator.onLine) return;
 
     // Jika push stream SSE sedang aktif menerima data real-time, skip HTTP fetch untuk meniadakan lag jaringan
-    if ((SubstationState.eventSource || SubstationState.hybridEventSource) && (Date.now() - lastSseEventTimestamp < 2500)) {
+    if ((SubstationState.eventSource || SubstationState.hybridEventSource) && (Date.now() - lastSseEventTimestamp < 3500)) {
         return;
     }
 
@@ -1342,9 +1469,14 @@ async function fetchFirebaseData() {
 
     // Fetch Gardu DK-186
     try {
-        const endpoint = `${cleanUrl}/${SubstationState.firebasePath}.json`;
+        const endpoint = FirebaseAuthManager.buildAuthedUrl(`${cleanUrl}/${SubstationState.firebasePath}.json`);
         const fetchStart = performance.now();
         const response = await fetch(endpoint, { cache: 'no-store' });
+        if (response.status === 401 || response.status === 403) {
+            const refreshed = await FirebaseAuthManager.ensureToken(true);
+            if (refreshed) initFirebaseStreaming();
+            return;
+        }
         if (response.ok) {
             const rttMs = Math.round(performance.now() - fetchStart);
             const json = await response.json();
@@ -1363,7 +1495,7 @@ async function fetchFirebaseData() {
     // Fetch Hybrid
     try {
         const hPath = SubstationState.hybridPath || 'hybrid';
-        const hybridEndpoint = `${cleanUrl}/${hPath}.json`;
+        const hybridEndpoint = FirebaseAuthManager.buildAuthedUrl(`${cleanUrl}/${hPath}.json`);
         const resH = await fetch(hybridEndpoint, { cache: 'no-store' });
         if (resH.ok) {
             const jsonH = await resH.json();
@@ -1599,10 +1731,12 @@ function parseAndApplyHybridTelemetry(raw) {
     const data = (raw.hybrid && typeof raw.hybrid === 'object') ? raw.hybrid :
                  ((raw.source && typeof raw.source === 'object') ? raw.source : raw);
 
-    // Baca kekuatan sinyal WiFi modem ESP32 (wifi_rssi_dbm dari ESP32S3_Hybrid_Fixed.ino)
+    // Baca kekuatan sinyal WiFi modem ESP32 (wifi_rssi / wifi_rssi_dbm dari ESP32 Hybrid)
     const hybridRssi = data.wifi_rssi_dbm !== undefined ? data.wifi_rssi_dbm
+                     : (data.wifi_rssi !== undefined ? data.wifi_rssi
                      : (raw.wifi_rssi_dbm !== undefined ? raw.wifi_rssi_dbm
-                     : (data.rssi !== undefined ? data.rssi : raw.rssi));
+                     : (raw.wifi_rssi !== undefined ? raw.wifi_rssi
+                     : (data.rssi !== undefined ? data.rssi : raw.rssi))));
     if (hybridRssi !== undefined && hybridRssi !== null) {
         updateEsp32WifiRssiUI(Number(hybridRssi));
     }
@@ -1868,7 +2002,10 @@ function updateWifiSpeedUI() {
 
 function initWifiSpeedMonitor() {
     updateWifiSpeedUI();
-    window.addEventListener('online', updateWifiSpeedUI);
+    window.addEventListener('online', () => {
+        updateWifiSpeedUI();
+        restartDataEngine();
+    });
     window.addEventListener('offline', updateWifiSpeedUI);
 }
 
@@ -1895,7 +2032,7 @@ function loadSavedConfig() {
     SubstationState.mode = 'firebase';
 }
 
-function restartDataEngine() {
+async function restartDataEngine() {
     if (SubstationState.simTimer) clearInterval(SubstationState.simTimer);
     if (SubstationState.pollingTimer) clearInterval(SubstationState.pollingTimer);
     if (SubstationState.eventSource) {
@@ -1909,11 +2046,12 @@ function restartDataEngine() {
 
     updateConnectionBadge(false);
 
-    // Selalu jalankan mode Real-Time Firebase dari ESP32-S3
+    // Selalu jalankan mode Real-Time Firebase dari ESP32-S3 (login Auth dulu jika dikonfigurasi)
     SubstationState.mode = 'firebase';
+    await FirebaseAuthManager.ensureToken(false);
     initFirebaseStreaming();
     fetchFirebaseData();
-    SubstationState.pollingTimer = setInterval(fetchFirebaseData, 500);
+    SubstationState.pollingTimer = setInterval(fetchFirebaseData, 2000);
 }
 
 // ==============================================================================
